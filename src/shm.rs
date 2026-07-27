@@ -123,6 +123,12 @@ pub struct SharedControlBlock {
     /// handles that already); this is the nominal/maximum value clients
     /// should plan around. Written once, same as `sample_rate_bits`.
     block_size: AtomicU32,
+    /// Number of slots (`N`) in the server's onset time wheel, as configured
+    /// by `--n-slots` at startup (capped at `crate::queue::MAX_SLOTS`, see
+    /// `main.rs`). Write-once, same handshake as `sample_rate_bits`/
+    /// `block_size` — the wheel's slot count never changes after
+    /// construction.
+    n_slots: AtomicU32,
     /// Which JACK time source drives `sample_clock` each block — one of
     /// `crate::clock::RFOFS_CLOCK_JACK_FRAME_TIME`/`RFOFS_CLOCK_JACK_TRANSPORT`.
     /// Initialized from the server's `--clock-mode` CLI flag at startup
@@ -159,6 +165,11 @@ impl SharedControlBlock {
     /// The audio server's nominal buffer size, in frames.
     pub fn block_size(&self) -> u32 {
         self.block_size.load(Ordering::Relaxed)
+    }
+
+    /// Number of slots (`N`) in the server's onset time wheel.
+    pub fn n_slots(&self) -> u32 {
+        self.n_slots.load(Ordering::Relaxed)
     }
 
     /// The active clock mode — `crate::clock::RFOFS_CLOCK_JACK_FRAME_TIME`
@@ -273,8 +284,11 @@ impl ServerShm {
     /// instead of assuming a fixed rate. `clock_mode` is the JACK time
     /// source (`crate::clock::RFOFS_CLOCK_JACK_FRAME_TIME`/
     /// `RFOFS_CLOCK_JACK_TRANSPORT`) selected for this run, published the
-    /// same way.
-    pub fn create(sample_rate: f32, block_size: u32, clock_mode: u32) -> io::Result<Self> {
+    /// same way. `n_slots` is the onset time wheel's configured slot count
+    /// (`--n-slots`, capped by the caller against `crate::queue::MAX_SLOTS`),
+    /// published the same way so clients can interpret
+    /// `QueueStats::slot_offset_histogram` against the wheel's actual size.
+    pub fn create(sample_rate: f32, block_size: u32, clock_mode: u32, n_slots: u32) -> io::Result<Self> {
         let name = shm_name_cstring();
         let mut fd = unsafe {
             libc::shm_open(
@@ -329,6 +343,7 @@ impl ServerShm {
             (*ptr).version.store(VERSION, Ordering::Relaxed);
             (*ptr).sample_rate_bits.store(sample_rate.to_bits(), Ordering::Relaxed);
             (*ptr).block_size.store(block_size, Ordering::Relaxed);
+            (*ptr).n_slots.store(n_slots, Ordering::Relaxed);
             (*ptr).clock_mode.store(clock_mode, Ordering::Relaxed);
             (*ptr).stats_enabled.store(cfg!(feature = "statistics") as u32, Ordering::Relaxed);
             (*ptr).ready.store(1, Ordering::Release);

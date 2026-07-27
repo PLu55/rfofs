@@ -1,6 +1,6 @@
 use clap::Parser;
 use rfofs::clock::ClockMode;
-use rfofs::queue::{kill_queue, time_wheel};
+use rfofs::queue::{kill_queue, time_wheel, MAX_SLOTS};
 use rfofs::shm::ServerShm;
 use rfofs::{PanMode, RfofsEngine};
 
@@ -47,7 +47,10 @@ struct Cli {
 
     /// Number of slots (`N`) in the onset time wheel. Combined with the
     /// slot duration (the JACK server's block size), this sets the wheel's
-    /// scheduling horizon (`n_slots * block_size` samples).
+    /// scheduling horizon (`n_slots * block_size` samples). Capped at
+    /// `rfofs::queue::MAX_SLOTS` — the width of the shared-memory
+    /// `slot_offset_histogram` stat, so a larger wheel wouldn't fit its
+    /// admission-lead-time distribution without lossy clamping.
     #[arg(short = 'n', long = "n-slots", default_value_t = 256)]
     n_slots: usize,
 
@@ -127,6 +130,14 @@ fn main() {
         );
         std::process::exit(1);
     }
+    if cli.n_slots > MAX_SLOTS {
+        eprintln!(
+            "--n-slots {} exceeds the maximum this server supports ({MAX_SLOTS}); \
+             pass a smaller --n-slots.",
+            cli.n_slots
+        );
+        std::process::exit(1);
+    }
 
     // ── Queues ────────────────────────────────────────────────────────────
     // D = JACK's current block size (the wheel fires in lockstep with the
@@ -146,7 +157,7 @@ fn main() {
     // with no separate sync step. Published alongside the actual sample
     // rate/buffer size JACK just handed us, so clients don't have to assume
     // fixed values.
-    let shm = ServerShm::create(sample_rate, block_size as u32, clock_mode.as_u32())
+    let shm = ServerShm::create(sample_rate, block_size as u32, clock_mode.as_u32(), cli.n_slots as u32)
         .expect("failed to create control-plane shm segment");
     let shm_block = shm.block();
     wheel_rx.attach_stats(&shm_block.stats);

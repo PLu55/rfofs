@@ -138,14 +138,20 @@ impl<T> Wheel<T> {
     }
 }
 
-/// Width of [`QueueStats::slot_offset_histogram`], fixed at compile time so
-/// the histogram can be embedded directly in the shared-memory control
-/// block regardless of the wheel's actual `n_slots` (CLI-configurable, see
-/// `main.rs`, and potentially far larger than this). Bucket `i` counts
-/// events admitted exactly `i` slots ahead of the wheel's current slot, for
-/// `i < SLOT_OFFSET_HISTOGRAM_BUCKETS - 1`; the last bucket is an overflow
-/// counting everything `>= SLOT_OFFSET_HISTOGRAM_BUCKETS - 1` slots ahead.
-pub const SLOT_OFFSET_HISTOGRAM_BUCKETS: usize = 64;
+/// Upper bound on a [`Wheel`]'s `n_slots`, enforced by `main.rs` against the
+/// CLI-configurable `--n-slots` (the wheel itself doesn't hard-enforce this —
+/// see [`Wheel::new`]) so it stays a real cap rather than just documentation.
+/// Doing double duty, it's also the fixed compile-time width of
+/// [`QueueStats::slot_offset_histogram`], so the histogram can be embedded
+/// directly in the shared-memory control block and — because it matches the
+/// enforced cap — is always wide enough to cover every slot offset a
+/// CLI-configured wheel can actually produce, with no overflow bucket ever
+/// hit in practice. Bucket `i` counts events admitted exactly `i` slots
+/// ahead of the wheel's current slot, for `i < MAX_SLOTS - 1`; the last
+/// bucket is an overflow counting everything `>= MAX_SLOTS - 1` slots ahead
+/// (reachable only for a wheel constructed with `n_slots > MAX_SLOTS`
+/// directly, bypassing the CLI).
+pub const MAX_SLOTS: usize = 256;
 
 /// Lock-free counters tracking [`TimeWheelConsumer`] admission/scheduling
 /// outcomes, plus current wheel occupancy. `#[repr(C)]` so it can be
@@ -170,11 +176,11 @@ pub struct QueueStats {
     /// Number of events currently scheduled in the wheel, not yet fired.
     pub queue_size: AtomicU64,
     /// Histogram of how many slots ahead of the wheel's current slot each
-    /// successfully admitted event landed in — see
-    /// [`SLOT_OFFSET_HISTOGRAM_BUCKETS`]. Lets an external reader see
-    /// whether onsets tend to arrive just-in-time (mass near bucket 0) or
-    /// scheduled well ahead (mass in higher buckets, or the overflow one).
-    pub slot_offset_histogram: [AtomicU64; SLOT_OFFSET_HISTOGRAM_BUCKETS],
+    /// successfully admitted event landed in — see [`MAX_SLOTS`]. Lets an
+    /// external reader see whether onsets tend to arrive just-in-time (mass
+    /// near bucket 0) or scheduled well ahead (mass in higher buckets, or
+    /// the overflow one).
+    pub slot_offset_histogram: [AtomicU64; MAX_SLOTS],
 }
 
 impl Default for QueueStats {
@@ -298,8 +304,7 @@ impl TimeWheelConsumer {
                 if let Some(stats) = self.stats {
                     match result {
                         Ok(slot_delta) => {
-                            let bucket =
-                                (slot_delta as usize).min(SLOT_OFFSET_HISTOGRAM_BUCKETS - 1);
+                            let bucket = (slot_delta as usize).min(MAX_SLOTS - 1);
                             stats.slot_offset_histogram[bucket].fetch_add(1, Ordering::Relaxed);
                         }
                         Err((_, reason)) => {
@@ -628,15 +633,18 @@ mod tests {
     #[test]
     #[cfg(feature = "statistics")]
     fn drain_block_safe_clamps_far_slot_offsets_into_the_overflow_bucket() {
-        let (mut tx, mut rx) = time_wheel(8, 200, 1, 8); // n_slots=200, D=1 -> horizon=200
+        // n_slots=300 deliberately exceeds MAX_SLOTS — only reachable by
+        // constructing a wheel directly (bypassing main.rs's CLI cap) — so
+        // the histogram's fixed width is actually exercised.
+        let (mut tx, mut rx) = time_wheel(8, 300, 1, 8); // n_slots=300, D=1 -> horizon=300
         let stats: &'static QueueStats = Box::leak(Box::default());
         rx.attach_stats(stats);
-        tx.push(params(150)).unwrap(); // slot_delta 150, far past the histogram's width
+        tx.push(params(280)).unwrap(); // slot_delta 280, far past the histogram's width
 
         let mut out = Vec::new();
         rx.drain_block_safe(0, 1, &mut out);
         assert_eq!(
-            stats.slot_offset_histogram[SLOT_OFFSET_HISTOGRAM_BUCKETS - 1].load(Ordering::Relaxed),
+            stats.slot_offset_histogram[MAX_SLOTS - 1].load(Ordering::Relaxed),
             1
         );
     }

@@ -23,24 +23,33 @@ extern "C" {
 #define RFOFS_CLOCK_JACK_FRAME_TIME 1u
 #define RFOFS_CLOCK_JACK_TRANSPORT  2u
 
-/* Width of RfofsStats.slot_offset_histogram — mirrors
- * rfofs::queue::SLOT_OFFSET_HISTOGRAM_BUCKETS (src/queue.rs). */
-#define RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS 64u
+/* Upper bound on the server's --n-slots, and width of
+ * RfofsStats.slot_offset_histogram — mirrors rfofs::queue::MAX_SLOTS
+ * (src/queue.rs). */
+#define RFOFS_MAX_SLOTS 256u
 
 /* Opaque handle returned by rfofs_connect(); pass to every other call. */
 typedef struct ClientHandle ClientHandle;
 
 /* Snapshot of the queue stats living in the shared control block.
  * slot_offset_histogram[i] counts FOFs admitted exactly i slots ahead of the
- * wheel's current slot, except the last bucket
- * (RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS - 1), which is an overflow for
- * everything at or beyond that many slots ahead. */
+ * wheel's current slot, except the last bucket (RFOFS_MAX_SLOTS - 1), which
+ * is an overflow for everything at or beyond that many slots ahead. */
 typedef struct RfofsStats {
     uint64_t too_late;
     uint64_t too_early;
     uint64_t slot_full;
+    /* Number of FOF onsets currently admitted into the wheel and pending
+     * (not yet drained into the engine), sampled once per block after
+     * draining — i.e. the wheel's live occupancy, not a cumulative counter. */
     uint64_t queue_size;
-    uint64_t slot_offset_histogram[RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS];
+    /* Number of slots (N) configured for the server's onset time wheel
+     * (--n-slots at startup, capped at RFOFS_MAX_SLOTS). Fixed for the
+     * server's lifetime — included so a reader can interpret
+     * slot_offset_histogram against the wheel's actual size rather than
+     * assuming it always spans RFOFS_MAX_SLOTS. */
+    uint64_t n_slots;
+    uint64_t slot_offset_histogram[RFOFS_MAX_SLOTS];
 } RfofsStats;
 
 /* Attempt to attach to an already-running rfofs's control plane.

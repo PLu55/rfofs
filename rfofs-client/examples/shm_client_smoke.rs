@@ -15,7 +15,7 @@ use rfofs_client::{
     rfofs_add_fof, rfofs_block_size, rfofs_clock_mode, rfofs_connect, rfofs_current_sample,
     rfofs_disconnect, rfofs_get_stats, rfofs_kill, rfofs_sample_rate, rfofs_set_clock_mode,
     rfofs_stats_enabled, RfofsStats, RFOFS_CLOCK_JACK_FRAME_TIME, RFOFS_CLOCK_JACK_TRANSPORT,
-    RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS,
+    RFOFS_MAX_SLOTS,
 };
 
 fn main() {
@@ -90,15 +90,16 @@ fn main() {
         too_early: 0,
         slot_full: 0,
         queue_size: 0,
-        slot_offset_histogram: [0; RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS],
+        n_slots: 0,
+        slot_offset_histogram: [0; RFOFS_MAX_SLOTS],
     };
     let rc = unsafe { rfofs_get_stats(handle, &mut stats) };
     println!(
-        "rfofs_get_stats -> {rc}: too_late={} too_early={} slot_full={} queue_size={}",
-        stats.too_late, stats.too_early, stats.slot_full, stats.queue_size
+        "rfofs_get_stats -> {rc}: too_late={} too_early={} slot_full={} queue_size={} n_slots={}",
+        stats.too_late, stats.too_early, stats.slot_full, stats.queue_size, stats.n_slots
     );
-    // Only print non-zero buckets — with a default 256-slot wheel most of
-    // the histogram's 64 buckets will be empty for a smoke test this short.
+    // Only print non-zero buckets — most of the histogram's RFOFS_MAX_SLOTS
+    // buckets will be empty for a smoke test this short.
     for (i, count) in stats.slot_offset_histogram.iter().enumerate() {
         if *count > 0 {
             println!("  slot_offset_histogram[{i}] = {count}");

@@ -20,11 +20,11 @@ pub const RFOFS_CLOCK_JACK_FRAME_TIME: u32 = rfofs::clock::RFOFS_CLOCK_JACK_FRAM
 /// `rfofs::clock::RFOFS_CLOCK_JACK_TRANSPORT`.
 pub const RFOFS_CLOCK_JACK_TRANSPORT: u32 = rfofs::clock::RFOFS_CLOCK_JACK_TRANSPORT;
 
-/// Width of `RfofsStats::slot_offset_histogram`. Mirrors
-/// `rfofs::queue::SLOT_OFFSET_HISTOGRAM_BUCKETS` — kept as a separate
-/// constant here since C-ABI consumers of this cdylib don't link against
-/// the `rfofs` crate directly.
-pub const RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS: usize = rfofs::queue::SLOT_OFFSET_HISTOGRAM_BUCKETS;
+/// Upper bound on the server's `--n-slots`, and width of
+/// `RfofsStats::slot_offset_histogram`. Mirrors `rfofs::queue::MAX_SLOTS` —
+/// kept as a separate constant here since C-ABI consumers of this cdylib
+/// don't link against the `rfofs` crate directly.
+pub const RFOFS_MAX_SLOTS: usize = rfofs::queue::MAX_SLOTS;
 
 /// Opaque handle returned by [`rfofs_connect`].
 pub struct ClientHandle(ClientShm);
@@ -35,14 +35,22 @@ pub struct RfofsStats {
     pub too_late: u64,
     pub too_early: u64,
     pub slot_full: u64,
+    /// Number of FOF onsets currently admitted into the wheel and pending
+    /// (not yet drained into the engine), sampled once per block after
+    /// draining — i.e. the wheel's live occupancy, not a cumulative counter.
     pub queue_size: u64,
+    /// Number of slots (`N`) configured for the server's onset time wheel
+    /// (`--n-slots` at startup, capped at `RFOFS_MAX_SLOTS`). Fixed for the
+    /// server's lifetime, unlike the other fields here — included so a
+    /// reader can interpret `slot_offset_histogram` against the wheel's
+    /// actual size rather than assuming it always spans `RFOFS_MAX_SLOTS`.
+    pub n_slots: u64,
     /// Histogram of how many slots ahead of the wheel's current slot each
     /// admitted FOF landed in at scheduling time — bucket `i` counts
     /// `slot_delta == i` events, except the last bucket
-    /// (`RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS - 1`), which is an overflow for
-    /// everything at or beyond that many slots ahead. See
-    /// `rfofs::queue::SLOT_OFFSET_HISTOGRAM_BUCKETS`.
-    pub slot_offset_histogram: [u64; RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS],
+    /// (`RFOFS_MAX_SLOTS - 1`), which is an overflow for everything at or
+    /// beyond that many slots ahead. See `rfofs::queue::MAX_SLOTS`.
+    pub slot_offset_histogram: [u64; RFOFS_MAX_SLOTS],
 }
 
 /// Attempt to attach to an already-running `rfofs`'s control plane.
@@ -250,7 +258,7 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         return -1;
     }
     let stats = &handle.0.block().stats;
-    let mut slot_offset_histogram = [0u64; RFOFS_SLOT_OFFSET_HISTOGRAM_BUCKETS];
+    let mut slot_offset_histogram = [0u64; RFOFS_MAX_SLOTS];
     for (dst, src) in slot_offset_histogram.iter_mut().zip(stats.slot_offset_histogram.iter()) {
         *dst = src.load(std::sync::atomic::Ordering::Relaxed);
     }
@@ -259,6 +267,7 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         too_early: stats.too_early.load(std::sync::atomic::Ordering::Relaxed),
         slot_full: stats.slot_full.load(std::sync::atomic::Ordering::Relaxed),
         queue_size: stats.queue_size.load(std::sync::atomic::Ordering::Relaxed),
+        n_slots: handle.0.block().n_slots() as u64,
         slot_offset_histogram,
     };
     unsafe { out.write(snapshot) };
