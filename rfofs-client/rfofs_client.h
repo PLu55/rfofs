@@ -97,7 +97,7 @@ int32_t rfofs_set_clock_mode(ClientHandle* handle, uint32_t mode);
  * absorb the bridging thread's poll latency) — start_sample is an absolute
  * sample count since the server started, not relative to the client's
  * connection time. Returns 0 if handle is null. */
-uint64_t rfofs_current_sample(ClientHandle* handle);
+uint64_t rfofs_next_block_sample(ClientHandle* handle);
 
 /* Submit a new FOF onset. id == 0 is fire-and-forget; nonzero ids are
  * individually killable via rfofs_kill().

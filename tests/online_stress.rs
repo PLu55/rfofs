@@ -233,7 +233,7 @@ struct StressConfig {
     density_hz: f64,
     /// PRNG seed — fixed per test for reproducibility.
     seed: u64,
-    /// How far ahead of the server's live `current_sample()` the first
+    /// How far ahead of the server's live `next_block_sample()` the first
     /// onset is scheduled.
     lead_secs: f64,
     /// Pacer's forward-lookahead cap, as a fraction of the wheel's horizon
@@ -308,13 +308,13 @@ fn wait_until_within_lookahead(
 ) {
     let deadline = Instant::now() + stall_timeout;
     loop {
-        let now = block.current_sample();
+        let now = block.next_block_sample();
         if start_sample <= now.saturating_add(lookahead_samples) {
             return;
         }
         if Instant::now() > deadline {
             panic!(
-                "server clock stalled: still {} samples ahead of current_sample()={} \
+                "server clock stalled: still {} samples ahead of next_block_sample()={} \
                  after {:?} — is rfofs alive?",
                 start_sample - now,
                 now,
@@ -361,7 +361,7 @@ fn run_stress_push_loop(block: &SharedControlBlock, cfg: &StressConfig) {
     let mean_gap_samples = sample_rate / cfg.density_hz;
 
     let mut rng = SplitMix64::new(cfg.seed);
-    let t0 = block.current_sample() + (sample_rate * cfg.lead_secs) as u64;
+    let t0 = block.next_block_sample() + (sample_rate * cfg.lead_secs) as u64;
     let mut cum_offset = 0u64;
 
     for _ in 0..cfg.n_fofs {

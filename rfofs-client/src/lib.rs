@@ -140,9 +140,9 @@ pub unsafe extern "C" fn rfofs_set_clock_mode(handle: *mut ClientHandle, mode: u
 /// `handle` must be null or a valid pointer returned by [`rfofs_connect`]
 /// that hasn't yet been passed to [`rfofs_disconnect`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rfofs_current_sample(handle: *mut ClientHandle) -> u64 {
+pub unsafe extern "C" fn rfofs_next_block_sample(handle: *mut ClientHandle) -> u64 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
-    handle.0.block().current_sample()
+    handle.0.block().next_block_sample()
 }
 
 /// Release a handle obtained from [`rfofs_connect`]. `handle` must not be

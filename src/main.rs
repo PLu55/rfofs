@@ -220,7 +220,7 @@ fn main() {
             }
 
             engine.process_block(&mut slices, block_size);
-            shm_block.set_current_sample(engine.sample_clock());
+            shm_block.set_next_block_sample(engine.sample_clock());
 
             jack::Control::Continue
         },

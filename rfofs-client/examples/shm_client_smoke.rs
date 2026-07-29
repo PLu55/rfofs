@@ -12,8 +12,8 @@
 //! gracefully (returns null) instead of crashing.
 
 use rfofs_client::{
-    rfofs_add_fof, rfofs_block_size, rfofs_clock_mode, rfofs_connect, rfofs_current_sample,
-    rfofs_disconnect, rfofs_get_stats, rfofs_kill, rfofs_sample_rate, rfofs_set_clock_mode,
+    rfofs_add_fof, rfofs_block_size, rfofs_clock_mode, rfofs_connect, rfofs_disconnect,
+    rfofs_get_stats, rfofs_kill, rfofs_next_block_sample, rfofs_sample_rate, rfofs_set_clock_mode,
     rfofs_stats_enabled, RfofsStats, RFOFS_CLOCK_JACK_FRAME_TIME, RFOFS_CLOCK_JACK_TRANSPORT,
     RFOFS_MAX_SLOTS,
 };
@@ -56,7 +56,7 @@ fn main() {
     // FOF in the wheel long after that deadline has passed (rejected as
     // too_late). Anchor off the server's live clock instead, with enough
     // headroom (~0.2s) to absorb the bridging thread's poll latency.
-    let now = unsafe { rfofs_current_sample(handle) };
+    let now = unsafe { rfofs_next_block_sample(handle) };
     let headroom = (sample_rate * 0.2) as u64;
     let start_sample = now + headroom;
 

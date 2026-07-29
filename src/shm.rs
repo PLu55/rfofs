@@ -142,7 +142,7 @@ pub struct SharedControlBlock {
     /// callback. Clients need this to submit `start_sample` values that
     /// land in the future relative to the *server's* clock — the wheel
     /// rejects anything already behind it as [`crate::queue::RejectReason::TooLate`].
-    current_sample: AtomicU64,
+    next_block_sample: AtomicU64,
     /// Whether this server binary was built with the `statistics` feature,
     /// i.e. whether `stats` below is actually kept up to date. Written once
     /// by `ServerShm::create` from `cfg!(feature = "statistics")`, same
@@ -209,14 +209,14 @@ impl SharedControlBlock {
     /// `start_sample` as this value plus some future headroom (enough to
     /// absorb the bridging thread's poll latency), not an absolute count
     /// from their own notion of time zero.
-    pub fn current_sample(&self) -> u64 {
-        self.current_sample.load(Ordering::Relaxed)
+    pub fn next_block_sample(&self) -> u64 {
+        self.next_block_sample.load(Ordering::Relaxed)
     }
 
     /// Publish the engine's current sample clock. Called once per audio
     /// block from the process callback (server side only).
-    pub fn set_current_sample(&self, sample: u64) {
-        self.current_sample.store(sample, Ordering::Relaxed);
+    pub fn set_next_block_sample(&self, sample: u64) {
+        self.next_block_sample.store(sample, Ordering::Relaxed);
     }
 
     /// Whether the attached server was built with the `statistics` feature.

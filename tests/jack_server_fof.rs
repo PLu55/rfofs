@@ -215,7 +215,7 @@ fn run_fof_smoke_test(
     std::thread::sleep(Duration::from_millis(300));
 
     let start_sample =
-        client_shm.block().current_sample() + (sample_rate as f64 * onset_offset_secs) as u64;
+        client_shm.block().next_block_sample() + (sample_rate as f64 * onset_offset_secs) as u64;
     client_shm
         .block()
         .try_push_fof(FofParams {
@@ -318,7 +318,7 @@ fn fof_onset_is_audible_after_live_clock_mode_switch() {
 ///
 /// Unlike `run_fof_smoke_test`'s single mid-recording onset, onsets here are
 /// submitted progressively — each scheduled a fixed `lead_secs` ahead of the
-/// server's own live `current_sample()` — rather than all at once, since the
+/// server's own live `next_block_sample()` — rather than all at once, since the
 /// time wheel's horizon (`n_slots * block_size` samples, see `src/queue.rs`)
 /// is far shorter than the full minute.
 #[test]
@@ -418,7 +418,7 @@ fn continuous_fofs_produce_signal_throughout_on_jack_output() {
 
     for i in 0..n_fofs {
         let start_sample =
-            client_shm.block().current_sample() + (sample_rate as f64 * lead_secs) as u64;
+            client_shm.block().next_block_sample() + (sample_rate as f64 * lead_secs) as u64;
         client_shm
             .block()
             .try_push_fof(FofParams {
