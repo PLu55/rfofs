@@ -22,24 +22,22 @@
 //! expected gap, so it can't skip past the real next onset) and repeat from
 //! there until the recording is exhausted.
 //!
-//! Runs the server with `--clock-mode transport` (see `src/clock.rs`)
-//! rather than the default `frame-time`: `frame-time` drives the engine's
-//! sample clock from `jack_frame_time()`, which JACK documents as an
-//! *estimate* of the current frame position (intended for cross-thread time
-//! correlation), not the exact deterministic frame count of the block being
-//! processed — empirically this measurably jitters the engine's per-block
-//! `block_start` on this path and corrupts onset spacing by tens to
-//! hundreds of samples. `transport`'s `jack_transport_query()` position is
-//! the exact, deterministic frame count instead, which is what this test
-//! needs to measure the engine's *own* scheduling accuracy rather than that
-//! JACK API choice's estimation noise. Since transport is shared, global
-//! JACK state (not scoped to this test's private shm segment), this test
-//! must not run concurrently with anything else that rolls transport on the
-//! same JACK server — see `SERIAL_TESTS` in `tests/jack_server_fof.rs` for
-//! the same caveat there; this file has no other tests to race against
-//! itself, but a full `cargo test` run does execute test *binaries*
-//! concurrently, so this could still race against that file's transport
-//! variants if run against the same live JACK server at the same time.
+//! Runs the server with its default `--clock-mode` (`frame-time`, driven by
+//! `jack_last_frame_time()` — see `src/clock.rs`). An earlier version of
+//! this test used `--clock-mode transport` instead, working around a real
+//! bug: `frame-time`'s very first `block_start` is whatever
+//! `jack_last_frame_time()` happens to read at server startup — an
+//! arbitrary sample count relative to the onset time wheel's `slot_duration`
+//! (`Wheel` in `src/queue.rs`), since it reflects real JACK server uptime,
+//! not anything tied to this server's own block size. The wheel's slot
+//! boundaries used to be anchored to absolute zero, which silently
+//! disagreed with the *actual* block boundaries whenever the starting
+//! sample clock wasn't itself a multiple of the slot duration — corrupting
+//! onset spacing by tens to hundreds of samples for a fraction of admitted
+//! grains (this test is what caught it). `Wheel` now anchors its slot grid
+//! to the remainder of the first `now` it ever observes instead of absolute
+//! zero (see `Wheel::origin`'s doc comment), fixing this regardless of
+//! clock source or starting value.
 //!
 //! Not hermetic — like `tests/jack_server_fof.rs`, this requires a real JACK
 //! server already running in the test environment.
@@ -81,16 +79,6 @@ struct ShmCleanup(CString);
 impl Drop for ShmCleanup {
     fn drop(&mut self) {
         unsafe { libc::shm_unlink(self.0.as_ptr()) };
-    }
-}
-
-/// Stops the JACK transport on drop, so this test doesn't leave the shared,
-/// system-wide transport rolling for other JACK clients afterwards.
-struct StopTransportOnDrop<'a>(&'a jack::Client);
-
-impl Drop for StopTransportOnDrop<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.transport().stop();
     }
 }
 
@@ -190,11 +178,9 @@ fn fof_onsets_land_at_exact_sample_spacing_on_jack_output() {
 
     // Piped (not null) stdin: main.rs blocks on a final `read_line` to stay
     // alive, and closing/EOF-ing that would make it exit immediately.
-    // `--clock-mode transport`: see the module doc comment for why.
     let _server = KillOnDrop(
         Command::new(env!("CARGO_BIN_EXE_rfofs"))
             .env(SHM_NAME_ENV, &shm_name)
-            .args(["--clock-mode", "transport"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -214,10 +200,6 @@ fn fof_onsets_land_at_exact_sample_spacing_on_jack_output() {
     let client_shm = ClientShm::attach().expect("failed to attach to rfofs control plane");
     let block = client_shm.block();
     let sample_rate = block.sample_rate();
-
-    harness_client.transport().locate(0).expect("failed to locate transport");
-    harness_client.transport().start().expect("failed to start transport");
-    let _stop_transport = StopTransportOnDrop(&harness_client);
 
     // `alpha` fixed per spec; `fade_level` is derived so the envelope decays
     // to silence in about DT_SAMPLES / 2 samples, at whatever the server's
@@ -257,9 +239,9 @@ fn fof_onsets_land_at_exact_sample_spacing_on_jack_output() {
             .expect("failed to spawn jack_probe"),
     );
 
-    // Let jack_probe finish registering + connecting its input ports (and
-    // the transport actually start rolling) before scheduling onsets, so
-    // recording has already started by the time the first one fires.
+    // Let jack_probe finish registering + connecting its input ports before
+    // scheduling onsets, so recording has already started by the time the
+    // first one fires.
     std::thread::sleep(Duration::from_millis(300));
 
     // All n_fofs onsets are pushed up front, in increasing start_sample

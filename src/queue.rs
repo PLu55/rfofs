@@ -20,6 +20,12 @@ use crate::fof::{FofParams, FofKillRequest};
 /// relative to the wheel's clock, are rejected — there is no overflow list
 /// or wraparound handling yet.
 ///
+/// Slot boundaries are anchored to the remainder of the first absolute
+/// `now` this wheel ever observes (see `Wheel::origin`), not to absolute
+/// zero — needed so a caller whose sample clock doesn't start at a
+/// multiple of `D` still gets every slot boundary aligned with its actual
+/// block boundaries.
+///
 /// All `N` slots are preallocated to capacity `M` at construction so that
 /// `schedule` never allocates on the hot (real-time) path.
 /// Why [`Wheel::schedule`] rejected an event.
@@ -38,10 +44,41 @@ struct Wheel<T> {
     slots: Vec<Vec<T>>,
     slot_duration: u64,
     slot_capacity: usize,
-    /// Absolute slot counter since epoch (not reduced modulo `n_slots`).
+    /// Slot counter relative to `origin` (not reduced modulo `n_slots`).
     /// `slot_index % n_slots` gives the array index of the slot currently
     /// at the wheel's read head.
     slot_index: u64,
+    /// `(first `now` ever passed to `advance`) % slot_duration`, lazily
+    /// captured on that first call (`None` beforehand, treated as `0`).
+    ///
+    /// Slot boundaries are defined relative to this origin rather than
+    /// absolute zero — i.e. slot `k`'s true sample range is
+    /// `[origin + k*slot_duration, origin + (k+1)*slot_duration)`, not
+    /// `[k*slot_duration, (k+1)*slot_duration)`. This matters because
+    /// callers don't all start their absolute sample clock at a multiple of
+    /// `slot_duration`: `OfflineRenderer` and `ClockMode::JackTransport`
+    /// (located to 0 before starting) do, but `ClockMode::JackFrameTime`'s
+    /// very first `block_start` is `jack_last_frame_time()`'s value at
+    /// server startup — an arbitrary sample count relative to
+    /// `slot_duration`, since it reflects real JACK server uptime, not
+    /// anything related to this wheel's own construction.
+    ///
+    /// Without this origin, slot `k`'s absolute-zero-anchored range
+    /// `[k*D, (k+1)*D)` silently disagrees with the *actual* block being
+    /// processed whenever that block covers `[block_start, block_start+D)`
+    /// for a `block_start` that isn't itself a multiple of `D` — every
+    /// block's `D`-sample span then straddles two absolute-zero-anchored
+    /// slot boundaries instead of matching one exactly. A deadline landing
+    /// in the later of those two commonly ends up scheduled into the slot
+    /// that fires one block *after* the block that actually contains it:
+    /// `fill_block` (`src/fof.rs`) then finds `start_sample < block_start`,
+    /// clamps its start offset to 0, and the grain's audible onset silently
+    /// shifts forward by up to `slot_duration - 1` samples. Anchoring to
+    /// the caller's own first `now` (rather than an assumed absolute zero)
+    /// eliminates this: slot boundaries then align exactly with this run's
+    /// actual block boundaries regardless of where its absolute clock
+    /// happens to start.
+    origin: Option<u64>,
 }
 
 impl<T> Wheel<T> {
@@ -53,6 +90,7 @@ impl<T> Wheel<T> {
             slot_duration,
             slot_capacity,
             slot_index: 0,
+            origin: None,
         }
     }
 
@@ -70,9 +108,11 @@ impl<T> Wheel<T> {
         self.slots.iter().map(Vec::len).sum()
     }
 
-    /// Start-of-interval time of the slot currently at the read head.
+    /// Start-of-interval absolute time of the slot currently at the read
+    /// head — see `origin`'s doc comment for why this isn't simply
+    /// `slot_index * slot_duration`.
     fn wheel_time(&self) -> u64 {
-        self.slot_index * self.slot_duration
+        self.origin.unwrap_or(0) + self.slot_index * self.slot_duration
     }
 
     /// Furthest deadline (exclusive) the wheel can currently accept.
@@ -110,13 +150,18 @@ impl<T> Wheel<T> {
     /// Advance the wheel's clock to `now`, firing (draining, in order)
     /// every slot whose interval fully elapsed along the way.
     ///
+    /// On the very first call, this also lazily establishes `origin` from
+    /// `now % slot_duration` (see its doc comment) — every slot boundary
+    /// for the rest of this wheel's life is defined relative to that
+    /// remainder rather than absolute zero.
+    ///
     /// `now` is normally only ever a `block_size` or so past the wheel's
     /// current clock, so this is normally O(1). But callers may also resync
     /// the wheel's clock to an external, absolute time source (see
     /// `RfofsEngine::set_sample_clock`, used for `ClockMode::JackFrameTime`)
-    /// whose origin predates the wheel's — e.g. `jack_frame_time()` counts
-    /// from when the *JACK server* started, not from when this wheel was
-    /// constructed, so the very first resync can jump `now` forward by
+    /// whose zero point predates the wheel's — e.g. `jack_last_frame_time()`
+    /// counts from when the *JACK server* started, not from when this wheel
+    /// was constructed, so the very first resync can jump `now` forward by
     /// billions of samples. Once the gap spans a full rotation
     /// (`n_slots` slots), every slot must still be drained once (any of
     /// them could hold a stale-but-undrained event), but no slot needs
@@ -124,8 +169,9 @@ impl<T> Wheel<T> {
     /// could only have fired already — so we jump `slot_index` straight to
     /// its target instead of stepping through the gap one slot at a time.
     fn advance(&mut self, now: u64, out: &mut Vec<T>) {
+        let origin = *self.origin.get_or_insert(now % self.slot_duration);
         let n_slots = self.n_slots() as u64;
-        let target_index = now / self.slot_duration;
+        let target_index = (now - origin) / self.slot_duration;
         if target_index <= self.slot_index {
             return;
         }

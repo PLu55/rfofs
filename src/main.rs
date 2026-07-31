@@ -199,7 +199,7 @@ fn main() {
             let active_clock_mode =
                 ClockMode::from_u32(shm_block.clock_mode()).unwrap_or(clock_mode);
             let block_start = match active_clock_mode {
-                ClockMode::JackFrameTime => client.frame_time() as u64,
+                ClockMode::JackFrameTime => ps.last_frame_time() as u64,
                 ClockMode::JackTransport => client
                     .transport()
                     .query()
