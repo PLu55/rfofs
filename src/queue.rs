@@ -186,23 +186,20 @@ impl<T> Wheel<T> {
     ///   which can be stopped and repositioned — including backwards — at
     ///   any time by any client.
     /// - `ClockMode::JackFrameTime`'s `jack_last_frame_time()` is monotonic
-    ///   under a real jackd, but under pipewire-jack it reports the
-    ///   *current graph driver's* frame counter, and PipeWire reassigns the
-    ///   driver whenever the graph's topology changes. Linking a downstream
-    ///   DAW's output to an audio interface migrates the whole connected
-    ///   group off `Dummy-Driver` onto the ALSA device node, whose counter
-    ///   is unrelated to the one the wheel had been running on. Measured on
-    ///   one such setup, a single `pw-link` moved `jack_last_frame_time()`
-    ///   backwards by 141,810,123 frames (≈49 minutes at 48 kHz); unlinking
-    ///   moved it forward by the same amount.
+    ///   under a real jackd, but not under pipewire-jack, where PipeWire
+    ///   swaps the underlying counter whenever it reassigns the graph's
+    ///   driver. `clock::FrameTimeMonotonizer` repairs that ahead of the
+    ///   engine, so in practice the wheel no longer sees those jumps —
+    ///   handling them here is the backstop for anything that slips past
+    ///   it, and for a live switch between clock modes.
     ///
     /// A backwards jump is the damaging one, and left unhandled it wedges
     /// the wheel for as long as the new clock takes to grow back past where
-    /// the old one had reached — 49 minutes in the case above, i.e. never in
-    /// practice. `target_index` stays below `slot_index`, so no slot ever
-    /// fires again; and because `wheel_time` is stranded in the future,
-    /// `schedule` rejects every fresh onset as [`RejectReason::TooLate`].
-    /// The engine goes silent with no path back.
+    /// the old one had reached — which for an observed driver reassignment
+    /// was 49 minutes, i.e. never in practice. `target_index` stays below
+    /// `slot_index`, so no slot ever fires again; and because `wheel_time`
+    /// is stranded in the future, `schedule` rejects every fresh onset as
+    /// [`RejectReason::TooLate`]. The engine goes silent with no path back.
     ///
     /// So a discontinuity in either direction re-anchors the grid to the
     /// new clock instead (see [`Wheel::reanchor`]). The threshold for

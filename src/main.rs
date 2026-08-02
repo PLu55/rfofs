@@ -1,5 +1,5 @@
 use clap::Parser;
-use rfofs::clock::ClockMode;
+use rfofs::clock::{ClockMode, FrameTimeMonotonizer};
 use rfofs::queue::{kill_queue, time_wheel, MAX_SLOTS};
 use rfofs::shm::ServerShm;
 use rfofs::{PanMode, RfofsEngine};
@@ -182,6 +182,7 @@ fn main() {
     );
 
     // ── Process callback ──────────────────────────────────────────────────
+    let mut monotonizer = FrameTimeMonotonizer::new(sample_rate);
     let process = jack::contrib::ClosureProcessHandler::new(
         move |client: &jack::Client, ps: &jack::ProcessScope| -> jack::Control {
             let block_size = ps.n_frames() as usize;
@@ -196,15 +197,30 @@ fn main() {
             // than stalling the callback; an unrecognized stored value
             // (shouldn't happen — `set_clock_mode` validates writes) falls
             // back to the CLI-selected startup mode.
+            //
+            // Frame time goes through `monotonizer` because JACK's
+            // monotonicity guarantee for it doesn't hold under pipewire-jack
+            // — see `FrameTimeMonotonizer` for what that costs and how it is
+            // repaired. Transport is passed through untouched: a relocation
+            // there is a deliberate act by whoever moved the transport, not
+            // an artifact, and following it is the whole point of the mode.
             let active_clock_mode =
                 ClockMode::from_u32(shm_block.clock_mode()).unwrap_or(clock_mode);
             let block_start = match active_clock_mode {
-                ClockMode::JackFrameTime => ps.last_frame_time() as u64,
-                ClockMode::JackTransport => client
-                    .transport()
-                    .query()
-                    .map(|tp| tp.pos.frame() as u64)
-                    .unwrap_or_else(|_| engine.sample_clock()),
+                ClockMode::JackFrameTime => {
+                    monotonizer.map(ps.last_frame_time() as u64, block_size as u64)
+                }
+                ClockMode::JackTransport => {
+                    // Frame time is running unobserved while transport
+                    // drives; drop the mapping so switching back re-derives
+                    // it rather than applying a stale offset.
+                    monotonizer.reset();
+                    client
+                        .transport()
+                        .query()
+                        .map(|tp| tp.pos.frame() as u64)
+                        .unwrap_or_else(|_| engine.sample_clock())
+                }
             };
             engine.set_sample_clock(block_start);
 

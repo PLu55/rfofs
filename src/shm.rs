@@ -189,14 +189,14 @@ impl SharedControlBlock {
     /// without touching the stored value, so a bad request can't leave the
     /// server unable to resolve a sample clock.
     ///
-    /// Caution: switching to a source whose reported sample count is
-    /// *smaller* than the one currently in effect (e.g. frame-time, which
-    /// only grows, down to a transport that's stopped or was just
-    /// relocated) can silently stall new FOF admission — the timing wheel's
-    /// clock is monotonic-only (see `Wheel::advance` in `queue.rs`), so
-    /// deadlines computed off the new, smaller clock look already-past
-    /// until it naturally grows back past where the wheel had already
-    /// reached. Switching to a *larger*-valued source is always safe.
+    /// Switching to a source whose reported sample count is *smaller* than
+    /// the one currently in effect (e.g. frame-time down to a transport
+    /// that's stopped or was just relocated) is a clock relocation, and
+    /// costs up to one horizon of already-scheduled onsets: the timing
+    /// wheel re-anchors onto the new clock and discards them, since their
+    /// deadlines belong to the timeline being left behind (see
+    /// `Wheel::advance` in `queue.rs`). Scheduling recovers on the next
+    /// block. Switching to a *larger*-valued source costs the same.
     pub fn set_clock_mode(&self, mode: u32) -> bool {
         if crate::clock::ClockMode::from_u32(mode).is_none() {
             return false;
