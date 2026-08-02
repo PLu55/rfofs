@@ -391,19 +391,40 @@ impl FofState {
     /// `buf` must be pre-zeroed; `block_start` is the absolute sample index of
     /// `buf[0]`.  Sub-block start and mid-block Dead transitions are handled
     /// internally — samples before the grain's start and after its death stay 0.
+    ///
+    /// `start_sample` only positions the grain within its *first* block; once
+    /// it has started (`t > 0`) it renders from the top of every subsequent
+    /// block and its absolute start time is no longer consulted. That matters
+    /// because the caller's sample clock can relocate mid-grain (see
+    /// `Wheel::advance` in `src/queue.rs` for why — a JACK transport locate,
+    /// or pipewire-jack reassigning the graph driver). Comparing
+    /// `start_sample` against a relocated `block_start` would otherwise
+    /// re-classify every sounding grain as not-yet-started: it would fall
+    /// silent mid-note, stop advancing `t`, and therefore never reach `Dead`
+    /// or be reaped — an unbounded leak of stuck grains, each still costing a
+    /// full pan-and-scatter pass per block in `RfofsEngine::process_block`.
     pub fn fill_block(&mut self, _sample_rate: f32, block_start: u64, buf: &mut [f32]) {
         if self.phase == FofPhase::Dead {
             return;
         }
 
-        let start_offset: usize = if self.params.start_sample > block_start {
+        let start_offset: usize = if self.t == 0 && self.params.start_sample > block_start {
             (self.params.start_sample - block_start) as usize
         } else {
             0
         };
 
         let block_size = buf.len();
-        debug_assert!(start_offset < block_size);
+        // A not-yet-started grain deadlined beyond this block renders nothing
+        // and waits. Callers don't produce that (the wheel only fires a grain
+        // in the block containing its deadline, so `start_offset < block_size`
+        // holds), but this is a real bounds check rather than a `debug_assert!`
+        // that vanishes in release — the loop below silently no-ops on an
+        // out-of-range offset, which is precisely how the stuck-grain leak
+        // described above went unnoticed.
+        if start_offset >= block_size {
+            return;
+        }
 
         let mut i = start_offset;
         while i < block_size {
@@ -1043,5 +1064,73 @@ mod tests {
         let mut buf = vec![0.0f32; 512];
         fast.fill_block(SR, block_start, &mut buf);
         assert!(buf.iter().all(|&s| s == 0.0));
+    }
+
+    // ── Relocating sample clock ──────────────────────────────────────────────
+
+    #[test]
+    fn started_grain_keeps_sounding_across_a_backwards_clock_jump() {
+        // The caller's clock can relocate below a sounding grain's absolute
+        // start_sample (JACK transport locate, or pipewire-jack reassigning
+        // the graph driver — see Wheel::advance in src/queue.rs). The grain
+        // must keep rendering rather than reverting to "not yet started".
+        let mut params = standard_params();
+        params.start_sample = 1_000_000;
+        let mut fast = FofState::spawn(params, SR);
+
+        let mut buf = vec![0.0f32; 512];
+        fast.fill_block(SR, 1_000_000, &mut buf);
+        assert!(buf.iter().any(|&s| s != 0.0));
+        let t_after_first_block = fast.t;
+        assert!(t_after_first_block > 0);
+
+        // Clock relocates far backwards, well below start_sample.
+        let mut buf2 = vec![0.0f32; 512];
+        fast.fill_block(SR, 200_000, &mut buf2);
+        assert!(
+            buf2.iter().any(|&s| s != 0.0),
+            "grain fell silent after the clock jump"
+        );
+        assert!(
+            fast.t > t_after_first_block,
+            "grain stopped advancing, so it could never reach Dead or be reaped"
+        );
+
+        // ...and it still dies on the relocated clock, rather than leaking.
+        let mut block_start = 200_512u64;
+        loop {
+            let mut buf = vec![0.0f32; 512];
+            fast.fill_block(SR, block_start, &mut buf);
+            block_start += 512;
+            if fast.phase == FofPhase::Dead {
+                break;
+            }
+            assert!(
+                block_start < 200_000 + 10 * SR as u64,
+                "grain did not die within 10s of the jump"
+            );
+        }
+    }
+
+    #[test]
+    fn unstarted_grain_deadlined_beyond_this_block_renders_nothing() {
+        // Bounds check on start_offset, previously only a debug_assert! —
+        // in release the fill loop just no-opped, which is how a stuck grain
+        // could sit in the pool indefinitely without anyone noticing.
+        let mut params = standard_params();
+        params.start_sample = 10_000;
+        let mut fast = FofState::spawn(params, SR);
+
+        let mut buf = vec![0.0f32; 512];
+        fast.fill_block(SR, 0, &mut buf); // start_offset 10_000 >> block of 512
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert_eq!(fast.t, 0);
+        assert_ne!(fast.phase, FofPhase::Dead);
+
+        // It starts normally once the clock reaches the block containing it.
+        let mut buf2 = vec![0.0f32; 512];
+        fast.fill_block(SR, 9_728, &mut buf2); // 10_000 - 9_728 = 272
+        assert!(buf2[..272].iter().all(|&s| s == 0.0));
+        assert!(buf2[272..].iter().any(|&s| s != 0.0));
     }
 }
