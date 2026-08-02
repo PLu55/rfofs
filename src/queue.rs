@@ -26,6 +26,12 @@ use crate::fof::{FofParams, FofKillRequest};
 /// multiple of `D` still gets every slot boundary aligned with its actual
 /// block boundaries.
 ///
+/// The wheel's clock is not assumed to be monotonic: a discontinuity in
+/// either direction re-anchors that grid to the relocated clock and
+/// discards whatever was still scheduled against the old one. See
+/// [`Wheel::advance`] for why the callers' clock sources jump, and
+/// [`Wheel::reanchor`] for what re-anchoring does.
+///
 /// All `N` slots are preallocated to capacity `M` at construction so that
 /// `schedule` never allocates on the hot (real-time) path.
 /// Why [`Wheel::schedule`] rejected an event.
@@ -49,7 +55,9 @@ struct Wheel<T> {
     /// at the wheel's read head.
     slot_index: u64,
     /// `(first `now` ever passed to `advance`) % slot_duration`, lazily
-    /// captured on that first call (`None` beforehand, treated as `0`).
+    /// captured on that first call (`None` beforehand, treated as `0`) and
+    /// re-captured from the new clock by [`Wheel::reanchor`] whenever
+    /// `advance` sees a discontinuity.
     ///
     /// Slot boundaries are defined relative to this origin rather than
     /// absolute zero — i.e. slot `k`'s true sample range is
@@ -168,9 +176,58 @@ impl<T> Wheel<T> {
     /// visiting more than once — anything further back than one rotation
     /// could only have fired already — so we jump `slot_index` straight to
     /// its target instead of stepping through the gap one slot at a time.
+    ///
+    /// # Clock discontinuities
+    ///
+    /// None of the callers' clock sources is reliably monotonic, so `now`
+    /// can also *relocate* rather than advance:
+    ///
+    /// - `ClockMode::JackTransport` follows the shared JACK transport,
+    ///   which can be stopped and repositioned — including backwards — at
+    ///   any time by any client.
+    /// - `ClockMode::JackFrameTime`'s `jack_last_frame_time()` is monotonic
+    ///   under a real jackd, but under pipewire-jack it reports the
+    ///   *current graph driver's* frame counter, and PipeWire reassigns the
+    ///   driver whenever the graph's topology changes. Linking a downstream
+    ///   DAW's output to an audio interface migrates the whole connected
+    ///   group off `Dummy-Driver` onto the ALSA device node, whose counter
+    ///   is unrelated to the one the wheel had been running on. Measured on
+    ///   one such setup, a single `pw-link` moved `jack_last_frame_time()`
+    ///   backwards by 141,810,123 frames (≈49 minutes at 48 kHz); unlinking
+    ///   moved it forward by the same amount.
+    ///
+    /// A backwards jump is the damaging one, and left unhandled it wedges
+    /// the wheel for as long as the new clock takes to grow back past where
+    /// the old one had reached — 49 minutes in the case above, i.e. never in
+    /// practice. `target_index` stays below `slot_index`, so no slot ever
+    /// fires again; and because `wheel_time` is stranded in the future,
+    /// `schedule` rejects every fresh onset as [`RejectReason::TooLate`].
+    /// The engine goes silent with no path back.
+    ///
+    /// So a discontinuity in either direction re-anchors the grid to the
+    /// new clock instead (see [`Wheel::reanchor`]). The threshold for
+    /// "forward" is *strictly more* than one full rotation: a gap of
+    /// exactly `n_slots` slots elapses every slot exactly once, loses
+    /// nothing, and is the ordinary catch-up path above. Beyond that the
+    /// `min(n_slots)` clamp means we can no longer tell how stale any
+    /// slot's contents are, only that everything is overdue by more than a
+    /// whole horizon — so there is no longer a catch-up to perform.
     fn advance(&mut self, now: u64, out: &mut Vec<T>) {
-        let origin = *self.origin.get_or_insert(now % self.slot_duration);
         let n_slots = self.n_slots() as u64;
+        let origin = match self.origin {
+            // Very first call: establish the grid. `slot_index` jumping
+            // from 0 to wherever `now` lands is grid establishment, not a
+            // relocation, so it deliberately skips the check below.
+            None => *self.origin.insert(now % self.slot_duration),
+            Some(origin) => {
+                let wheel_time = origin + self.slot_index * self.slot_duration;
+                if now < wheel_time || (now - wheel_time) / self.slot_duration > n_slots {
+                    self.reanchor(now);
+                    return;
+                }
+                origin
+            }
+        };
         let target_index = (now - origin) / self.slot_duration;
         if target_index <= self.slot_index {
             return;
@@ -181,6 +238,31 @@ impl<T> Wheel<T> {
             out.append(&mut self.slots[idx]);
         }
         self.slot_index = target_index;
+    }
+
+    /// Re-anchor the slot grid onto a relocated clock, so that
+    /// `wheel_time()` reads exactly `now` again and subsequent slot
+    /// boundaries line up with the new clock's block boundaries — the same
+    /// alignment `origin` establishes at startup, rebuilt for the timeline
+    /// the caller has just moved to.
+    ///
+    /// Everything still scheduled is discarded. Those deadlines are
+    /// absolute sample positions on the *old* timeline, so after a
+    /// relocation there is no moment at which firing them would be right:
+    /// keeping them would strand them permanently (backwards jump) or dump
+    /// a whole horizon's worth of stale onsets into a single block as one
+    /// cluster (forward jump). Dropping them costs at most one horizon of
+    /// grains — the producer keeps supplying onsets computed off the new
+    /// clock, which are admitted normally from the next block on.
+    ///
+    /// `Vec::clear` keeps each slot's preallocated capacity, so this stays
+    /// allocation-free and safe to call from the audio thread.
+    fn reanchor(&mut self, now: u64) {
+        for slot in self.slots.iter_mut() {
+            slot.clear();
+        }
+        self.origin = Some(now % self.slot_duration);
+        self.slot_index = now / self.slot_duration;
     }
 }
 
@@ -548,6 +630,105 @@ mod tests {
         assert_eq!(w.len(), 1);
     }
 
+    // ── Wheel<T> clock discontinuities ───────────────────────────────────────
+
+    #[test]
+    fn wheel_first_advance_is_grid_establishment_not_a_relocation() {
+        // The first advance jumps slot_index from 0 to wherever `now` lands,
+        // which is arbitrarily far in for a JackFrameTime clock. That must
+        // still fire (not discard) anything admitted before it ran.
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8);
+        w.schedule(1, 5).unwrap(); // scheduled while origin is still None
+
+        let mut out = Vec::new();
+        w.advance(1000, &mut out);
+        assert_eq!(out, vec![1]);
+    }
+
+    #[test]
+    fn wheel_backwards_clock_jump_does_not_wedge_the_wheel() {
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8);
+        let mut out = Vec::new();
+        w.advance(1000, &mut out); // wheel_time 1000
+
+        // Clock relocates far backwards (pipewire-jack driver reassignment).
+        w.advance(200, &mut out);
+        assert!(out.is_empty());
+
+        // Deadlines on the relocated clock must be accepted and fire —
+        // before re-anchoring both of these failed: schedule returned
+        // TooLate and advance never moved again.
+        assert!(w.schedule(1, 205).is_ok());
+        w.advance(215, &mut out);
+        assert_eq!(out, vec![1]);
+    }
+
+    #[test]
+    fn wheel_backwards_clock_jump_discards_stale_events() {
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8);
+        let mut out = Vec::new();
+        w.advance(1000, &mut out);
+        w.schedule(1, 1005).unwrap();
+        w.schedule(2, 1015).unwrap();
+        assert_eq!(w.len(), 2);
+
+        w.advance(200, &mut out); // relocation
+        assert!(out.is_empty(), "stale events must not fire as a burst");
+        assert_eq!(w.len(), 0, "stale events must not be left stranded");
+    }
+
+    #[test]
+    fn wheel_reanchors_its_slot_grid_onto_the_relocated_clock() {
+        // The relocated clock is not a multiple of slot_duration, so this
+        // also pins that re-anchoring restores the startup alignment
+        // property: a slot boundary sits exactly at `now`.
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8);
+        let mut out = Vec::new();
+        w.advance(1000, &mut out);
+        w.advance(207, &mut out); // relocation
+
+        // wheel_time is exactly 207 again.
+        assert_eq!(w.schedule(1, 206).unwrap_err().1, RejectReason::TooLate);
+        assert!(w.schedule(2, 207).is_ok());
+
+        // ...and the next slot boundary is one full slot later, at 217.
+        w.advance(216, &mut out);
+        assert!(out.is_empty());
+        w.advance(217, &mut out);
+        assert_eq!(out, vec![2]);
+    }
+
+    #[test]
+    fn wheel_forward_jump_of_exactly_one_rotation_still_fires_everything() {
+        // Guards the relocation threshold's lower edge: a gap of exactly
+        // n_slots slots is the ordinary catch-up path, not a discontinuity.
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8); // horizon = 40
+        let mut out = Vec::new();
+        w.advance(100, &mut out); // wheel_time 100
+        w.schedule(1, 105).unwrap();
+        w.schedule(2, 135).unwrap(); // last slot inside the horizon
+
+        w.advance(140, &mut out); // exactly one rotation
+        assert_eq!(out, vec![1, 2]);
+    }
+
+    #[test]
+    fn wheel_forward_jump_beyond_one_rotation_reanchors() {
+        let mut w: Wheel<u64> = Wheel::new(4, 10, 8); // horizon = 40
+        let mut out = Vec::new();
+        w.advance(100, &mut out);
+        w.schedule(1, 105).unwrap();
+
+        w.advance(150, &mut out); // one slot more than a full rotation
+        assert!(out.is_empty());
+        assert_eq!(w.len(), 0);
+
+        // The wheel keeps working on the relocated clock.
+        assert!(w.schedule(2, 155).is_ok());
+        w.advance(160, &mut out);
+        assert_eq!(out, vec![2]);
+    }
+
     // ── TimeWheelProducer ────────────────────────────────────────────────────
 
     #[test]
@@ -723,6 +904,40 @@ mod tests {
             assert!(block_start < 10_000, "deferred entry was lost, not just delayed");
         }
         assert_eq!(out[0].start_sample, 500);
+    }
+
+    #[test]
+    fn drain_block_safe_recovers_after_a_backwards_clock_jump() {
+        // End-to-end shape of the pipewire-jack driver reassignment: the
+        // engine's block_start drops far below where the wheel's clock had
+        // reached. Before re-anchoring this wedged the wheel permanently —
+        // every later block admitted onsets and then rejected them all as
+        // TooLate against a wheel_time stranded in the future.
+        let (mut tx, mut rx) = time_wheel(8, 4, 16, 8); // D=16, horizon=64
+        let mut out = Vec::new();
+
+        // Prime the grid at a high clock value, as JackFrameTime does.
+        rx.drain_block_safe(1_000, 16, &mut out);
+        assert!(out.is_empty());
+
+        // Normal operation on that clock.
+        tx.push(params(1_020)).unwrap();
+        rx.drain_block_safe(1_016, 16, &mut out);
+        assert_eq!(
+            out.iter().map(|p| p.start_sample).collect::<Vec<_>>(),
+            [1_020]
+        );
+
+        // The clock relocates backwards.
+        out.clear();
+        rx.drain_block_safe(200, 16, &mut out);
+        assert!(out.is_empty());
+
+        // Onsets computed off the new clock are admitted and fire normally.
+        tx.push(params(220)).unwrap();
+        out.clear();
+        rx.drain_block_safe(216, 16, &mut out);
+        assert_eq!(out.iter().map(|p| p.start_sample).collect::<Vec<_>>(), [220]);
     }
 
     // ── KillQueue ────────────────────────────────────────────────────────────
