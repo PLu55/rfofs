@@ -8,6 +8,9 @@
 //! (per the scope of `rfofs::shm`) only one client process is expected to
 //! be attached to a given `rfofs` instance at a time.
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use rfofs::fof::{FofKillRequest, FofParams};
 use rfofs::shm::ClientShm;
 
@@ -26,8 +29,21 @@ pub const RFOFS_CLOCK_JACK_TRANSPORT: u32 = rfofs::clock::RFOFS_CLOCK_JACK_TRANS
 /// don't link against the `rfofs` crate directly.
 pub const RFOFS_MAX_SLOTS: usize = rfofs::queue::MAX_SLOTS;
 
+/// A (sample, wall-clock-time) pair `rfofs_estimated_current_sample`
+/// extrapolates forward from — see that function's doc comment.
+struct ClockAnchor {
+    sample: u64,
+    at: Instant,
+}
+
 /// Opaque handle returned by [`rfofs_connect`].
-pub struct ClientHandle(ClientShm);
+pub struct ClientHandle {
+    shm: ClientShm,
+    /// `None` until the first call to `rfofs_estimated_current_sample`.
+    /// Private to this handle — not shared across handles or processes, so
+    /// every fresh connection starts its extrapolation from scratch.
+    clock_anchor: Mutex<Option<ClockAnchor>>,
+}
 
 /// Snapshot of the queue stats living in the shared control block.
 #[repr(C)]
@@ -60,7 +76,7 @@ pub struct RfofsStats {
 #[unsafe(no_mangle)]
 pub extern "C" fn rfofs_connect() -> *mut ClientHandle {
     match ClientShm::attach() {
-        Ok(shm) => Box::into_raw(Box::new(ClientHandle(shm))),
+        Ok(shm) => Box::into_raw(Box::new(ClientHandle { shm, clock_anchor: Mutex::new(None) })),
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -73,7 +89,7 @@ pub extern "C" fn rfofs_connect() -> *mut ClientHandle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_sample_rate(handle: *mut ClientHandle) -> f32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0.0 };
-    handle.0.block().sample_rate()
+    handle.shm.block().sample_rate()
 }
 
 /// The audio server's nominal buffer size, in frames. Individual process
@@ -86,7 +102,7 @@ pub unsafe extern "C" fn rfofs_sample_rate(handle: *mut ClientHandle) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_block_size(handle: *mut ClientHandle) -> u32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
-    handle.0.block().block_size()
+    handle.shm.block().block_size()
 }
 
 /// The server's currently active clock mode — `RFOFS_CLOCK_JACK_FRAME_TIME`
@@ -101,7 +117,7 @@ pub unsafe extern "C" fn rfofs_block_size(handle: *mut ClientHandle) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_clock_mode(handle: *mut ClientHandle) -> u32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
-    handle.0.block().clock_mode()
+    handle.shm.block().clock_mode()
 }
 
 /// Switch which JACK time source drives the server's sample clock. Takes
@@ -127,7 +143,7 @@ pub unsafe extern "C" fn rfofs_clock_mode(handle: *mut ClientHandle) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_set_clock_mode(handle: *mut ClientHandle, mode: u32) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
-    if handle.0.block().set_clock_mode(mode) { 0 } else { -2 }
+    if handle.shm.block().set_clock_mode(mode) { 0 } else { -2 }
 }
 
 /// The engine's current absolute sample clock. Callers must submit
@@ -142,7 +158,61 @@ pub unsafe extern "C" fn rfofs_set_clock_mode(handle: *mut ClientHandle, mode: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_next_block_sample(handle: *mut ClientHandle) -> u64 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
-    handle.0.block().next_block_sample()
+    handle.shm.block().next_block_sample()
+}
+
+/// A continuously-advancing *estimate* of the server's current absolute
+/// sample clock, extrapolated between [`rfofs_next_block_sample`]'s
+/// block-quantized updates using wall-clock elapsed time — the same
+/// technique JACK's own `jack_frame_time()` uses to interpolate between
+/// `jack_last_frame_time()`'s exact-but-quantized updates.
+///
+/// [`rfofs_next_block_sample`] only changes once per server process block
+/// (every `rfofs_block_size()` samples, i.e. roughly once per JACK period).
+/// This function re-reads it on every call; whenever the value has moved
+/// since the last call (in either direction — including backwards, if the
+/// active clock source is relocated, e.g. via [`rfofs_set_clock_mode`]),
+/// it re-anchors to that (sample, wall-clock-time) pair and returns the
+/// sample exactly. Between anchor-refreshing calls, it instead
+/// extrapolates forward from the last anchor by
+/// `elapsed_wall_clock_time * rfofs_sample_rate()`, so repeated calls
+/// within the same server block return a smoothly increasing value rather
+/// than the same frozen one.
+///
+/// This is an estimate, not an exact reading — it drifts with real
+/// scheduling jitter between calls, only ever re-syncing when the
+/// underlying block boundary is next observed to move. It exists for
+/// callers that want a smoother "now" than the raw block-quantized value,
+/// e.g. for UI display or for shaving down the headroom added before
+/// submitting a `start_sample` to [`rfofs_add_fof`]. For scheduling a
+/// future onset, submitting relative to the exact
+/// [`rfofs_next_block_sample`] plus explicit headroom remains the more
+/// robust choice — this trades that exactness for smoothness.
+///
+/// The extrapolation anchor lives on `handle`, not shared across handles
+/// or processes, so the first call after [`rfofs_connect`] always returns
+/// [`rfofs_next_block_sample`]'s exact value with no extrapolation yet.
+/// Returns 0 if `handle` is null.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by [`rfofs_connect`]
+/// that hasn't yet been passed to [`rfofs_disconnect`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rfofs_estimated_current_sample(handle: *mut ClientHandle) -> u64 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0 };
+    let block_sample = handle.shm.block().next_block_sample();
+    let sample_rate = handle.shm.block().sample_rate() as f64;
+    let now = Instant::now();
+
+    let mut anchor = handle.clock_anchor.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = !matches!(&*anchor, Some(a) if a.sample == block_sample);
+    if stale {
+        *anchor = Some(ClockAnchor { sample: block_sample, at: now });
+        return block_sample;
+    }
+    let a = anchor.as_ref().unwrap();
+    let elapsed_secs = now.duration_since(a.at).as_secs_f64();
+    a.sample + (elapsed_secs * sample_rate) as u64
 }
 
 /// Release a handle obtained from [`rfofs_connect`]. `handle` must not be
@@ -204,7 +274,7 @@ pub unsafe extern "C" fn rfofs_add_fof(
         elev,
         distance,
     };
-    match handle.0.block().try_push_fof(params) {
+    match handle.shm.block().try_push_fof(params) {
         Ok(()) => 0,
         Err(_) => -2,
     }
@@ -222,7 +292,7 @@ pub unsafe extern "C" fn rfofs_add_fof(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_kill(handle: *mut ClientHandle, id: u64, fade_dur: f32) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
-    match handle.0.block().try_push_kill(FofKillRequest { id, fade_dur }) {
+    match handle.shm.block().try_push_kill(FofKillRequest { id, fade_dur }) {
         Ok(()) => 0,
         Err(_) => -2,
     }
@@ -240,7 +310,7 @@ pub unsafe extern "C" fn rfofs_kill(handle: *mut ClientHandle, id: u64, fade_dur
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_stats_enabled(handle: *mut ClientHandle) -> bool {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return false };
-    handle.0.block().stats_enabled()
+    handle.shm.block().stats_enabled()
 }
 
 /// Read a live snapshot of the queue stats into `*out`.
@@ -257,7 +327,7 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
     if out.is_null() {
         return -1;
     }
-    let stats = &handle.0.block().stats;
+    let stats = &handle.shm.block().stats;
     let mut slot_offset_histogram = [0u64; RFOFS_MAX_SLOTS];
     for (dst, src) in slot_offset_histogram.iter_mut().zip(stats.slot_offset_histogram.iter()) {
         *dst = src.load(std::sync::atomic::Ordering::Relaxed);
@@ -267,7 +337,7 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         too_early: stats.too_early.load(std::sync::atomic::Ordering::Relaxed),
         slot_full: stats.slot_full.load(std::sync::atomic::Ordering::Relaxed),
         queue_size: stats.queue_size.load(std::sync::atomic::Ordering::Relaxed),
-        n_slots: handle.0.block().n_slots() as u64,
+        n_slots: handle.shm.block().n_slots() as u64,
         slot_offset_histogram,
     };
     unsafe { out.write(snapshot) };

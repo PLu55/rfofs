@@ -99,6 +99,36 @@ int32_t rfofs_set_clock_mode(ClientHandle* handle, uint32_t mode);
  * connection time. Returns 0 if handle is null. */
 uint64_t rfofs_next_block_sample(ClientHandle* handle);
 
+/* A continuously-advancing *estimate* of the server's current absolute
+ * sample clock, extrapolated between rfofs_next_block_sample()'s
+ * block-quantized updates using wall-clock elapsed time — the same
+ * technique JACK's own jack_frame_time() uses to interpolate between
+ * jack_last_frame_time()'s exact-but-quantized updates.
+ *
+ * rfofs_next_block_sample() only changes once per server process block
+ * (roughly once per JACK period). This function re-reads it on every call;
+ * whenever the value has moved since the last call (in either direction),
+ * it re-anchors to that (sample, wall-clock-time) pair and returns the
+ * sample exactly. Between anchor-refreshing calls it instead extrapolates
+ * forward from the last anchor by
+ * elapsed_wall_clock_time * rfofs_sample_rate(), so repeated calls within
+ * the same server block return a smoothly increasing value rather than the
+ * same frozen one.
+ *
+ * This is an estimate, not an exact reading — it drifts with real
+ * scheduling jitter between calls. It exists for callers that want a
+ * smoother "now" than the raw block-quantized value, e.g. for UI display
+ * or for shaving down the headroom added before submitting a start_sample
+ * to rfofs_add_fof(). For scheduling a future onset, submitting relative
+ * to the exact rfofs_next_block_sample() plus explicit headroom remains
+ * the more robust choice.
+ *
+ * The extrapolation anchor lives on handle, not shared across handles or
+ * processes, so the first call after rfofs_connect() always returns
+ * rfofs_next_block_sample()'s exact value with no extrapolation yet.
+ * Returns 0 if handle is null. */
+uint64_t rfofs_estimated_current_sample(ClientHandle* handle);
+
 /* Submit a new FOF onset. id == 0 is fire-and-forget; nonzero ids are
  * individually killable via rfofs_kill().
  *
