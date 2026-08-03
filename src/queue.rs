@@ -416,7 +416,23 @@ impl TimeWheelConsumer {
     /// buffer for a later call — they are deferred, not dropped. This
     /// relies on the producer's non-decreasing `start_sample` ordering:
     /// draining stops at the first not-yet-ready entry.
+    ///
+    /// Resolves the wheel's clock to `block_start` *before* admitting
+    /// anything, rather than only advancing (and potentially re-anchoring,
+    /// see [`Wheel::advance`]) at the end against `block_start +
+    /// block_size`. For contiguous blocks `block_start` already matches the
+    /// wheel's clock, so this is a no-op. But when the caller's clock has
+    /// just relocated — most commonly backwards, see `Wheel::advance` — a
+    /// fresh onset computed off the *new* clock can arrive in this same
+    /// call. Resolving the relocation first means the admission loop below
+    /// checks it against the just-reanchored (current) clock; deferring
+    /// reanchoring to the trailing advance instead left admission running
+    /// against the stale, pre-relocation `wheel_time()`, which for a
+    /// backward jump is now far in the future — reliably misclassifying a
+    /// perfectly valid onset as [`RejectReason::TooLate`].
     pub fn drain_block_safe(&mut self, block_start: u64, block_size: u64, out: &mut Vec<FofParams>) {
+        self.wheel.advance(block_start, out);
+
         let admit_before = self.wheel.wheel_time() + self.wheel.horizon();
         while let Ok(chunk) = self.rx.read_chunk(1) {
             // SAFETY: chunk always has exactly 1 element.
@@ -933,6 +949,42 @@ mod tests {
         // Onsets computed off the new clock are admitted and fire normally.
         tx.push(params(220)).unwrap();
         out.clear();
+        rx.drain_block_safe(216, 16, &mut out);
+        assert_eq!(out.iter().map(|p| p.start_sample).collect::<Vec<_>>(), [220]);
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn drain_block_safe_does_not_misreport_too_late_for_a_same_block_relocation() {
+        // A fresh onset computed off the *new* clock can arrive in the very
+        // same drain_block_safe call that first observes a backward
+        // relocation. Before resolving the relocation ahead of admission,
+        // that onset was checked against the stale pre-relocation
+        // wheel_time (now far in the future) and misreported as TooLate,
+        // even though it is perfectly valid on the new clock.
+        let (mut tx, mut rx) = time_wheel(8, 4, 16, 8); // D=16, horizon=64
+        let stats: &'static QueueStats = Box::leak(Box::default());
+        rx.attach_stats(stats);
+        let mut out = Vec::new();
+
+        rx.drain_block_safe(1_000, 16, &mut out);
+        tx.push(params(1_020)).unwrap();
+        rx.drain_block_safe(1_016, 16, &mut out);
+
+        // Clock relocates backward AND a fresh onset computed off the new
+        // clock arrives in the same block.
+        tx.push(params(220)).unwrap();
+        out.clear();
+        rx.drain_block_safe(200, 16, &mut out);
+
+        assert_eq!(
+            stats.too_late.load(Ordering::Relaxed),
+            0,
+            "onset valid on the new clock was wrongly rejected as TooLate"
+        );
+        assert!(out.is_empty(), "220 is still ahead of this block's [200, 216) window");
+
+        // ...and it fires normally once the wheel's clock reaches it.
         rx.drain_block_safe(216, 16, &mut out);
         assert_eq!(out.iter().map(|p| p.start_sample).collect::<Vec<_>>(), [220]);
     }
