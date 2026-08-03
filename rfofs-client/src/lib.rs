@@ -55,6 +55,14 @@ pub struct RfofsStats {
     /// (not yet drained into the engine), sampled once per block after
     /// draining — i.e. the wheel's live occupancy, not a cumulative counter.
     pub queue_size: u64,
+    /// Total number of [`rfofs_add_fof`] calls made against this server
+    /// (i.e. reaching the shared control block), counted regardless of
+    /// whether the call then succeeded or failed with a full ring. Compare
+    /// against `too_late + too_early + slot_full` plus the histogram's sum
+    /// to see how many submitted onsets never made it into the wheel at
+    /// all — e.g. the server's bridging thread silently dropping an entry
+    /// when its own ingress ring is full, which has no counter of its own.
+    pub add_fof_calls: u64,
     /// Number of slots (`N`) configured for the server's onset time wheel
     /// (`--n-slots` at startup, capped at `RFOFS_MAX_SLOTS`). Fixed for the
     /// server's lifetime, unlike the other fields here — included so a
@@ -337,9 +345,27 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         too_early: stats.too_early.load(std::sync::atomic::Ordering::Relaxed),
         slot_full: stats.slot_full.load(std::sync::atomic::Ordering::Relaxed),
         queue_size: stats.queue_size.load(std::sync::atomic::Ordering::Relaxed),
+        add_fof_calls: stats.add_fof_calls.load(std::sync::atomic::Ordering::Relaxed),
         n_slots: handle.shm.block().n_slots() as u64,
         slot_offset_histogram,
     };
     unsafe { out.write(snapshot) };
+    0
+}
+
+/// Zero every counter read back by [`rfofs_get_stats`] — including
+/// `add_fof_calls`, which (unlike the others) this client's own past calls
+/// to [`rfofs_add_fof`] contributed to directly. Lets a caller start a fresh
+/// measurement window without disconnecting/reconnecting.
+///
+/// Returns 0 on success, -1 if `handle` is null.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by [`rfofs_connect`]
+/// that hasn't yet been passed to [`rfofs_disconnect`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rfofs_reset_stats(handle: *mut ClientHandle) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
+    handle.shm.block().reset_stats();
     0
 }

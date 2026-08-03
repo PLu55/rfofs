@@ -227,8 +227,28 @@ impl SharedControlBlock {
     }
 
     /// Submit a new FOF request. Called by the client (Racket) side.
+    ///
+    /// Counts towards [`QueueStats::add_fof_calls`] regardless of whether
+    /// the push below then succeeds — that field tracks calls into this
+    /// method, not admissions into the ring. Gated on [`Self::stats_enabled`]
+    /// (a runtime check, not a build-time `cfg`) rather than this crate's own
+    /// `statistics` feature: this method typically runs inside the *client*
+    /// binary (`rfofs-client`), which links `rfofs` as an ordinary
+    /// dependency and has no reason to share the server's feature flags —
+    /// `stats_enabled` is exactly the value the connected *server* published
+    /// at creation, which is what should decide whether counting happens.
     pub fn try_push_fof(&self, params: FofParams) -> Result<(), FofParams> {
+        if self.stats_enabled() {
+            self.stats.add_fof_calls.fetch_add(1, Ordering::Relaxed);
+        }
         self.fof_ring.try_push(params)
+    }
+
+    /// Zero every counter in the shared `stats` block — see
+    /// [`QueueStats::reset`]. Called by the client (Racket) side, e.g. to
+    /// start a fresh measurement window without reconnecting.
+    pub fn reset_stats(&self) {
+        self.stats.reset();
     }
 
     /// Drain one pending FOF request, if any. Called by rfofs's bridging thread.
@@ -557,5 +577,97 @@ mod tests {
         let p1 = params(10);
         let p2 = params(20);
         assert_ne!(p1.start_sample, p2.start_sample);
+    }
+
+    // ── Private shm round-trip (ServerShm::create + ClientShm::attach need
+    // no JACK — just POSIX shm) ─────────────────────────────────────────────
+
+    /// Serializes tests below that mutate the process-wide `SHM_NAME_ENV` —
+    /// `cargo test` runs this binary's unit tests on multiple threads by
+    /// default, and the env var is shared, process-global state.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `shm_unlink`s a private segment on drop.
+    struct ShmCleanup(CString);
+
+    impl Drop for ShmCleanup {
+        fn drop(&mut self) {
+            unsafe { libc::shm_unlink(self.0.as_ptr()) };
+        }
+    }
+
+    /// Creates a private `ServerShm`/`ClientShm` pair against a unique shm
+    /// segment name, so this doesn't collide with a real running `rfofs` or
+    /// with other tests in this binary. Caller must hold `serial_guard()`
+    /// for as long as the returned handles are alive.
+    fn private_shm_pair(test_name: &str) -> (ServerShm, ShmCleanup, ClientShm) {
+        let shm_name = format!("/rfofs_test_{test_name}_{}", std::process::id());
+        // SAFETY: serialized by `serial_guard()`.
+        unsafe { std::env::set_var(SHM_NAME_ENV, &shm_name) };
+        let cleanup = ShmCleanup(CString::new(shm_name).unwrap());
+        let server = ServerShm::create(48_000.0, 128, crate::clock::RFOFS_CLOCK_JACK_FRAME_TIME, 8)
+            .expect("failed to create private control-plane segment");
+        let client = ClientShm::attach().expect("failed to attach to private control-plane segment");
+        (server, cleanup, client)
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn try_push_fof_counts_calls_regardless_of_push_outcome() {
+        let _serial = serial_guard();
+        let (_server, _cleanup, client) = private_shm_pair("add_fof_calls");
+        let block = client.block();
+        assert!(block.stats_enabled(), "this build enables the statistics feature");
+
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 0);
+        block.try_push_fof(params(10)).unwrap();
+        block.try_push_fof(params(20)).unwrap();
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 2);
+
+        // Still counts a call whose push then fails (ring full) — it's a
+        // call counter, not an admission counter.
+        for _ in 0..FOF_CAP {
+            let _ = block.try_push_fof(params(1));
+        }
+        assert!(block.try_push_fof(params(1)).is_err(), "ring should now be full");
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 3 + FOF_CAP as u64);
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn reset_stats_zeroes_add_fof_calls() {
+        let _serial = serial_guard();
+        let (_server, _cleanup, client) = private_shm_pair("reset_stats");
+        let block = client.block();
+
+        block.try_push_fof(params(10)).unwrap();
+        block.try_push_fof(params(20)).unwrap();
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 2);
+
+        block.reset_stats();
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 0);
+
+        // The block keeps working normally afterwards.
+        block.try_push_fof(params(30)).unwrap();
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn try_push_fof_does_not_count_calls_when_stats_disabled() {
+        let _serial = serial_guard();
+        let (_server, _cleanup, client) = private_shm_pair("add_fof_calls_disabled");
+        let block = client.block();
+        if block.stats_enabled() {
+            // Built with --features statistics: covered by
+            // try_push_fof_counts_calls_regardless_of_push_outcome instead.
+            return;
+        }
+
+        block.try_push_fof(params(10)).unwrap();
+        block.try_push_fof(params(20)).unwrap();
+        assert_eq!(block.stats.add_fof_calls.load(Ordering::Relaxed), 0);
     }
 }

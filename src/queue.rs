@@ -1,6 +1,4 @@
-use std::sync::atomic::AtomicU64;
-#[cfg(feature = "statistics")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::fof::{FofParams, FofKillRequest};
@@ -282,7 +280,8 @@ pub const MAX_SLOTS: usize = 256;
 /// outcomes, plus current wheel occupancy. `#[repr(C)]` so it can be
 /// embedded directly inside a shared-memory segment (see `shm.rs`) and read
 /// by an external process without any locking or copying — the audio
-/// thread updates these in place from [`TimeWheelConsumer::drain_block_safe`].
+/// thread updates these in place from [`TimeWheelConsumer::drain_block_safe`]
+/// (`add_fof_calls` is the one exception — see its own doc comment).
 #[repr(C)]
 pub struct QueueStats {
     /// Count of events rejected because their deadline had already passed
@@ -300,6 +299,18 @@ pub struct QueueStats {
     pub slot_full: AtomicU64,
     /// Number of events currently scheduled in the wheel, not yet fired.
     pub queue_size: AtomicU64,
+    /// Total number of `rfofs_add_fof` calls a client has made against this
+    /// server — i.e. `SharedControlBlock::try_push_fof` invocations,
+    /// counted regardless of whether the push into `fof_ring` then succeeded
+    /// or failed (ring full). Unlike every other field here, this is
+    /// incremented from `try_push_fof` on the *client's* side of the
+    /// process boundary, not by the audio thread — see that method's doc
+    /// comment in `shm.rs`. Comparing this against `too_late`/`too_early`/
+    /// `slot_full`/successfully-admitted counts (the histogram's sum) shows
+    /// how many submitted onsets never even made it into the wheel — e.g.
+    /// `main.rs`'s bridging thread silently dropping an entry when the
+    /// wheel's ingress ring is full, which has no counter of its own.
+    pub add_fof_calls: AtomicU64,
     /// Histogram of how many slots ahead of the wheel's current slot each
     /// successfully admitted event landed in — see [`MAX_SLOTS`]. Lets an
     /// external reader see whether onsets tend to arrive just-in-time (mass
@@ -315,7 +326,30 @@ impl Default for QueueStats {
             too_early: AtomicU64::new(0),
             slot_full: AtomicU64::new(0),
             queue_size: AtomicU64::new(0),
+            add_fof_calls: AtomicU64::new(0),
             slot_offset_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl QueueStats {
+    /// Zero every counter in place (`queue_size` included, even though it's
+    /// a live gauge rather than a cumulative counter — the next
+    /// [`TimeWheelConsumer::drain_block_safe`] call overwrites it with the
+    /// wheel's actual occupancy regardless, so resetting it here is
+    /// harmless). Safe to call while the audio thread and/or a client are
+    /// concurrently incrementing other counters: each store is independently
+    /// atomic, but nothing here is a consistent snapshot-and-clear — a
+    /// concurrent increment landing between this method's stores can still
+    /// be observed afterwards, same as any other `Relaxed` counter reset.
+    pub fn reset(&self) {
+        self.too_late.store(0, Ordering::Relaxed);
+        self.too_early.store(0, Ordering::Relaxed);
+        self.slot_full.store(0, Ordering::Relaxed);
+        self.queue_size.store(0, Ordering::Relaxed);
+        self.add_fof_calls.store(0, Ordering::Relaxed);
+        for bucket in &self.slot_offset_histogram {
+            bucket.store(0, Ordering::Relaxed);
         }
     }
 }

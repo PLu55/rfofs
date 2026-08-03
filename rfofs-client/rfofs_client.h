@@ -43,6 +43,12 @@ typedef struct RfofsStats {
      * (not yet drained into the engine), sampled once per block after
      * draining — i.e. the wheel's live occupancy, not a cumulative counter. */
     uint64_t queue_size;
+    /* Total number of rfofs_add_fof() calls made against this server (i.e.
+     * reaching the shared control block), counted regardless of whether the
+     * call then succeeded or failed with a full ring. Compare against
+     * too_late + too_early + slot_full plus the histogram's sum to see how
+     * many submitted onsets never made it into the wheel at all. */
+    uint64_t add_fof_calls;
     /* Number of slots (N) configured for the server's onset time wheel
      * (--n-slots at startup, capped at RFOFS_MAX_SLOTS). Fixed for the
      * server's lifetime — included so a reader can interpret
@@ -159,6 +165,14 @@ bool rfofs_stats_enabled(ClientHandle* handle);
  *
  * Returns 0 on success, -1 if handle or out is null. */
 int32_t rfofs_get_stats(ClientHandle* handle, RfofsStats* out);
+
+/* Zero every counter read back by rfofs_get_stats() — including
+ * add_fof_calls, which (unlike the others) this client's own past calls to
+ * rfofs_add_fof() contributed to directly. Lets a caller start a fresh
+ * measurement window without disconnecting/reconnecting.
+ *
+ * Returns 0 on success, -1 if handle is null. */
+int32_t rfofs_reset_stats(ClientHandle* handle);
 
 #ifdef __cplusplus
 }
