@@ -27,7 +27,7 @@ int32_t  rfofs_add_fof(void* handle,
                         float alpha, float beta, float fade_level, float fade_dur,
                         float azm, float elev, float distance);
 int32_t  rfofs_kill(void* handle, uint64_t id, float fade_dur);
-int32_t  rfofs_get_stats(void* handle, RfofsStats* out);
+int64_t  rfofs_get_stats(void* handle, RfofsStats* out, size_t out_size);
 int32_t  rfofs_reset_stats(void* handle);
 ```
 
@@ -38,7 +38,12 @@ momentarily full (retry). `RfofsStats` holds `too_late`, `too_early`,
 `slot_full`, `queue_size`, `add_fof_calls`, `n_slots`,
 `slot_offset_histogram`, and `max_slot_occupancy` — see
 [`STATS.md`](STATS.md) for what each field means and how to read them
-together. `rfofs_reset_stats` zeroes all of them.
+together. `rfofs_get_stats` writes at most `out_size` bytes and returns its
+own `sizeof(RfofsStats)`, so a caller whose struct definition falls behind
+this library's degrades to missing new fields instead of a buffer overflow
+— see `STATS.md`'s "ABI safety" section, especially if you're mirroring
+`RfofsStats` by hand outside Rust (e.g. from Racket). `rfofs_reset_stats`
+zeroes all of them.
 
 ## Racket usage
 

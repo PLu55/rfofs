@@ -329,18 +329,68 @@ pub unsafe extern "C" fn rfofs_stats_enabled(handle: *mut ClientHandle) -> bool 
     handle.shm.block().stats_enabled()
 }
 
-/// Read a live snapshot of the queue stats into `*out`.
+/// Copy `snapshot` into `out`, writing at most `out_size` bytes — never
+/// more, regardless of how large `RfofsStats` actually is. Split out from
+/// [`rfofs_get_stats`] so the truncation behavior can be unit-tested
+/// against a plain byte buffer, without needing a live `ClientHandle`.
 ///
-/// Returns 0 on success, -1 if `handle` or `out` is null.
+/// Returns `size_of::<RfofsStats>()` (this library's *current* idea of the
+/// struct's size) so the caller can tell whether their buffer covered the
+/// whole thing.
+///
+/// # Safety
+/// `out` must be valid and writable for at least `out_size` bytes.
+unsafe fn copy_stats_truncated(snapshot: &RfofsStats, out: *mut u8, out_size: usize) -> usize {
+    let full_size = std::mem::size_of::<RfofsStats>();
+    let to_copy = out_size.min(full_size);
+    // SAFETY: `to_copy <= out_size`, and the caller guarantees `out` is
+    // writable for `out_size` bytes; `snapshot` is a valid `&RfofsStats`,
+    // hence readable for `full_size >= to_copy` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping((snapshot as *const RfofsStats).cast::<u8>(), out, to_copy);
+    }
+    full_size
+}
+
+/// Read a live snapshot of the queue stats into `out`, writing at most
+/// `out_size` bytes.
+///
+/// `RfofsStats` has grown before (most recently to add `max_slot_occupancy`)
+/// and may grow again — new fields are always appended at the end. A caller
+/// linking against an older copy of this header/library than the one it's
+/// now running with (or, for non-Rust callers such as Racket, a hand-rolled
+/// mirror of `RfofsStats` that hasn't been updated) would otherwise have
+/// this function overflow its buffer by however many bytes the struct grew.
+/// Passing `out_size` — the size of the buffer *you* actually allocated,
+/// per *your* copy of the struct definition — caps the write at that many
+/// bytes no matter how large this library's own `RfofsStats` has become, so
+/// a stale caller degrades to "missing the newest fields" instead of
+/// silently corrupting adjacent memory. See `STATS.md` for the full
+/// explanation and a worked example of the caller-side check.
+///
+/// Returns this library's current `sizeof(RfofsStats)` on success (always a
+/// small positive value distinct from every error code below) — compare it
+/// against your own `sizeof(RfofsStats)` (or the `out_size` you passed) to
+/// detect that mismatch: if the returned value is larger, your struct
+/// definition is stale and the fields it doesn't know about were not
+/// written. Every field within `out_size` bytes is always written in full
+/// and safe to read regardless.
+///
+/// Returns -1 if `handle` or `out` is null, or `out_size` is 0.
 ///
 /// # Safety
 /// `handle` must be null or a valid pointer returned by [`rfofs_connect`]
 /// that hasn't yet been passed to [`rfofs_disconnect`]. `out` must be null
-/// or a valid, properly aligned pointer, writable for a whole `RfofsStats`.
+/// or a valid, properly aligned pointer, writable for at least `out_size`
+/// bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut RfofsStats) -> i32 {
+pub unsafe extern "C" fn rfofs_get_stats(
+    handle: *mut ClientHandle,
+    out: *mut RfofsStats,
+    out_size: usize,
+) -> i64 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
-    if out.is_null() {
+    if out.is_null() || out_size == 0 {
         return -1;
     }
     let stats = &handle.shm.block().stats;
@@ -358,8 +408,9 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         slot_offset_histogram,
         max_slot_occupancy: stats.max_slot_occupancy.load(std::sync::atomic::Ordering::Relaxed),
     };
-    unsafe { out.write(snapshot) };
-    0
+    // SAFETY: `out` is non-null (checked above) and the caller guarantees
+    // it's writable for `out_size` bytes.
+    unsafe { copy_stats_truncated(&snapshot, out.cast::<u8>(), out_size) as i64 }
 }
 
 /// Zero every counter read back by [`rfofs_get_stats`] — including
@@ -377,4 +428,69 @@ pub unsafe extern "C" fn rfofs_reset_stats(handle: *mut ClientHandle) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
     handle.shm.block().reset_stats();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snapshot() -> RfofsStats {
+        RfofsStats {
+            too_late: 1,
+            too_early: 2,
+            slot_full: 3,
+            queue_size: 4,
+            add_fof_calls: 5,
+            n_slots: 6,
+            slot_offset_histogram: [7; RFOFS_MAX_SLOTS],
+            max_slot_occupancy: 8,
+        }
+    }
+
+    #[test]
+    fn copy_stats_truncated_never_writes_past_out_size() {
+        // Simulates a caller whose own `RfofsStats` mirror predates
+        // `max_slot_occupancy` — 8 bytes smaller than the real struct.
+        let snapshot = sample_snapshot();
+        let full_size = std::mem::size_of::<RfofsStats>();
+        let out_size = full_size - 8;
+
+        // One extra byte past `out_size`, acting as a canary for anything
+        // the copy shouldn't touch.
+        let mut buf = vec![0xAAu8; out_size + 1];
+        let reported = unsafe { copy_stats_truncated(&snapshot, buf.as_mut_ptr(), out_size) };
+
+        assert_eq!(reported, full_size, "must report the current full size regardless of out_size");
+        assert_eq!(buf[out_size], 0xAA, "must never write past out_size, even though more data exists");
+        assert_eq!(&buf[0..8], &snapshot.too_late.to_ne_bytes(), "fields within out_size are still written in full");
+    }
+
+    #[test]
+    fn copy_stats_truncated_writes_everything_when_buffer_is_full_size() {
+        let snapshot = sample_snapshot();
+        let full_size = std::mem::size_of::<RfofsStats>();
+        let mut buf = vec![0u8; full_size];
+
+        let reported = unsafe { copy_stats_truncated(&snapshot, buf.as_mut_ptr(), full_size) };
+
+        assert_eq!(reported, full_size);
+        let out: RfofsStats = unsafe { std::ptr::read(buf.as_ptr().cast()) };
+        assert_eq!(out.too_late, snapshot.too_late);
+        assert_eq!(out.max_slot_occupancy, snapshot.max_slot_occupancy);
+        assert_eq!(out.slot_offset_histogram, snapshot.slot_offset_histogram);
+    }
+
+    #[test]
+    fn copy_stats_truncated_handles_oversized_buffer() {
+        // A caller with a *newer* struct definition than this library
+        // knows about (out_size > full_size) must not read past `snapshot`.
+        let snapshot = sample_snapshot();
+        let full_size = std::mem::size_of::<RfofsStats>();
+        let mut buf = vec![0xAAu8; full_size + 8];
+
+        let reported = unsafe { copy_stats_truncated(&snapshot, buf.as_mut_ptr(), full_size + 8) };
+
+        assert_eq!(reported, full_size);
+        assert_eq!(&buf[full_size..], &[0xAA; 8], "bytes beyond full_size are left untouched, not zeroed or garbage");
+    }
 }

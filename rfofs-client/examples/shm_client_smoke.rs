@@ -95,7 +95,7 @@ fn main() {
         slot_offset_histogram: [0; RFOFS_MAX_SLOTS],
         max_slot_occupancy: 0,
     };
-    let rc = unsafe { rfofs_get_stats(handle, &mut stats) };
+    let rc = unsafe { rfofs_get_stats(handle, &mut stats, std::mem::size_of::<RfofsStats>()) };
     println!(
         "rfofs_get_stats -> {rc}: too_late={} too_early={} slot_full={} queue_size={} \
          add_fof_calls={} n_slots={} max_slot_occupancy={}",
@@ -117,7 +117,7 @@ fn main() {
 
     let rc = unsafe { rfofs_reset_stats(handle) };
     println!("rfofs_reset_stats -> {rc}");
-    let rc = unsafe { rfofs_get_stats(handle, &mut stats) };
+    let rc = unsafe { rfofs_get_stats(handle, &mut stats, std::mem::size_of::<RfofsStats>()) };
     println!(
         "rfofs_get_stats (post-reset) -> {rc}: too_late={} too_early={} slot_full={} \
          queue_size={} add_fof_calls={} n_slots={}",

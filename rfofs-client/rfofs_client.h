@@ -12,6 +12,7 @@
 #define RFOFS_CLIENT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -166,10 +167,26 @@ int32_t rfofs_kill(ClientHandle* handle, uint64_t id, float fade_dur);
  * Returns false if handle is null. */
 bool rfofs_stats_enabled(ClientHandle* handle);
 
-/* Read a live snapshot of the queue stats into *out.
+/* Read a live snapshot of the queue stats into out, writing at most
+ * out_size bytes.
  *
- * Returns 0 on success, -1 if handle or out is null. */
-int32_t rfofs_get_stats(ClientHandle* handle, RfofsStats* out);
+ * RfofsStats has grown before (most recently to add max_slot_occupancy) and
+ * may grow again — new fields are always appended at the end. If you're
+ * calling this from outside Rust (e.g. Racket via ffi/unsafe) with your own
+ * hand-rolled mirror of this struct, pass sizeof(your struct) as out_size,
+ * not sizeof(RfofsStats) from whichever copy of this header you last
+ * looked at — that's exactly the mismatch this parameter protects against.
+ * The write is capped at out_size bytes no matter how large this library's
+ * own RfofsStats has become, so a stale caller degrades to "missing the
+ * newest fields" instead of corrupting memory past its buffer. See
+ * STATS.md for a worked example.
+ *
+ * Returns this library's current sizeof(RfofsStats) on success — compare it
+ * against the out_size you passed to detect a stale struct definition on
+ * your side (returned value larger than out_size means fields beyond your
+ * buffer exist and weren't written). Returns -1 if handle or out is null,
+ * or out_size is 0. */
+int64_t rfofs_get_stats(ClientHandle* handle, RfofsStats* out, size_t out_size);
 
 /* Zero every counter read back by rfofs_get_stats() — including
  * add_fof_calls, which (unlike the others) this client's own past calls to

@@ -21,6 +21,64 @@ was actually built this way — if not, `rfofs_get_stats` still succeeds but
 every field reads back as 0, which looks identical to "nothing has happened
 yet." Always check `rfofs_stats_enabled` before trusting a snapshot.
 
+## ABI safety: always pass `out_size`
+
+`RfofsStats` has grown before — `add_fof_calls` and `max_slot_occupancy`
+were both added after the struct's first release — and will likely grow
+again as new counters are added. New fields are always appended at the end,
+never inserted in the middle or reordered, but the struct's overall *size*
+still changes each time.
+
+That matters because `rfofs_get_stats` doesn't know anything about your
+side of the FFI boundary. If you're calling it from Rust via this crate,
+the compiler keeps your `RfofsStats` and the library's in lockstep for you.
+But if you're calling it from C, Racket, or anything else that has to
+define its own mirror of `RfofsStats` by hand — which is the expected way
+to use this library outside Rust — that mirror is a snapshot frozen at
+whatever point you wrote it. Nothing re-checks it against the library
+you're actually linked against at runtime.
+
+`rfofs_get_stats(handle, out, out_size)`'s `out_size` parameter exists
+specifically for this. Always pass the size of *your own* struct
+definition — not `sizeof(RfofsStats)` copied from whatever version of this
+header you last read, but literally `sizeof(your_struct)` computed at your
+call site:
+
+```c
+/* C */
+int64_t full_size = rfofs_get_stats(handle, &out, sizeof(out));
+if (full_size > (int64_t)sizeof(out)) {
+    /* Your RfofsStats mirror is missing fields the running library has.
+       They weren't written — everything within sizeof(out) still is. */
+}
+```
+
+```racket
+;; Racket, ffi/unsafe — RfofsStats mirrored as a cstruct
+(define-cstruct _RfofsStats
+  ([too-late _uint64] [too-early _uint64] [slot-full _uint64]
+   [queue-size _uint64] [add-fof-calls _uint64] [n-slots _uint64]
+   [slot-offset-histogram (_array _uint64 RFOFS-MAX-SLOTS)]
+   [max-slot-occupancy _uint64]))
+
+(define out (make-RfofsStats 0 0 0 0 0 0 (make-vector RFOFS-MAX-SLOTS 0) 0))
+(define full-size (rfofs_get_stats handle out (ctype-sizeof _RfofsStats)))
+```
+
+The library caps its write at `out_size` bytes no matter how large its own
+`RfofsStats` has actually grown, so a stale caller-side definition degrades
+gracefully to "the newest field(s) aren't populated" instead of an
+out-of-bounds write past your buffer. Skipping `out_size` — or passing a
+stale, hardcoded `sizeof(RfofsStats)` instead of measuring your actual
+struct — reopens exactly that hole: the library writes its *current*
+struct's full size regardless, and if your buffer is smaller than that,
+the bytes past its end belong to something else in your process's memory.
+A `max_slot_occupancy` (or any other field) reading back as a huge,
+nonsensical number after upgrading `librfofs_client.so` without also
+updating your own struct mirror is the signature of exactly this: not a
+corrupted counter, but a buffer overflow into whatever happened to sit
+next to your `RfofsStats` allocation.
+
 ## The pipeline these counters describe
 
 An onset submitted via `rfofs_add_fof` travels through three stages before
