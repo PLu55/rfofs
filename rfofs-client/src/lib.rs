@@ -61,7 +61,8 @@ pub struct RfofsStats {
     /// against `too_late + too_early + slot_full` plus the histogram's sum
     /// to see how many submitted onsets never made it into the wheel at
     /// all — e.g. the server's bridging thread silently dropping an entry
-    /// when its own ingress ring is full, which has no counter of its own.
+    /// when its own ingress ring is full (see `ingress_max_usage` for that
+    /// ring's occupancy, though not this specific drop count).
     pub add_fof_calls: u64,
     /// Number of slots (`N`) configured for the server's onset time wheel
     /// (`--n-slots` at startup, capped at `RFOFS_MAX_SLOTS`). Fixed for the
@@ -83,6 +84,17 @@ pub struct RfofsStats {
     /// rejecting onsets outright. See
     /// `rfofs::queue::QueueStats::max_slot_occupancy`.
     pub max_slot_occupancy: u64,
+    /// High-water mark of how many entries have ever sat in the server's
+    /// SPSC ingress ring (`--ingress-capacity`, not itself exposed here) —
+    /// the ring carrying FOF onsets from the control-plane bridging thread
+    /// into the onset time wheel — at once, since the server started or the
+    /// last [`rfofs_reset_stats`] call. Like `max_slot_occupancy`, this is a
+    /// peak sampled once per audio block, not a live gauge, and never
+    /// decreases on its own. A value approaching `--ingress-capacity` is an
+    /// early warning that onsets are arriving faster than the bridging
+    /// thread can drain them into the wheel. See
+    /// `rfofs::queue::QueueStats::ingress_max_usage`.
+    pub ingress_max_usage: u64,
 }
 
 /// Attempt to attach to an already-running `rfofs`'s control plane.
@@ -407,6 +419,7 @@ pub unsafe extern "C" fn rfofs_get_stats(
         n_slots: handle.shm.block().n_slots() as u64,
         slot_offset_histogram,
         max_slot_occupancy: stats.max_slot_occupancy.load(std::sync::atomic::Ordering::Relaxed),
+        ingress_max_usage: stats.ingress_max_usage.load(std::sync::atomic::Ordering::Relaxed),
     };
     // SAFETY: `out` is non-null (checked above) and the caller guarantees
     // it's writable for `out_size` bytes.
@@ -444,6 +457,7 @@ mod tests {
             n_slots: 6,
             slot_offset_histogram: [7; RFOFS_MAX_SLOTS],
             max_slot_occupancy: 8,
+            ingress_max_usage: 9,
         }
     }
 

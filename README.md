@@ -52,10 +52,10 @@ install` as usual to install the resulting binary/library.)
 
 With this feature, the running `rfofs` server keeps its scheduling stats
 (rejected/admitted FOF counts, live queue size, a histogram of how many
-slots ahead of the wheel's current slot each admitted FOF landed in, and a
-high-water mark of the busiest slot's occupancy — see `QueueStats` in
-`src/queue.rs`) up to date in the shared control block, readable live via
-`rfofs-client`'s `rfofs_get_stats`. A connected client can check
+slots ahead of the wheel's current slot each admitted FOF landed in, and
+high-water marks of the busiest slot's occupancy and the ingress ring's
+occupancy — see `QueueStats` in `src/queue.rs`) up to date in the shared
+control block, readable live via `rfofs-client`'s `rfofs_get_stats`. A connected client can check
 `rfofs_stats_enabled` to tell whether the server it's attached to was built
 with this feature — without it, `rfofs_get_stats` still succeeds but every
 field reads back as 0. See

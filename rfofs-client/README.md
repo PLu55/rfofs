@@ -36,8 +36,8 @@ segment doesn't match this build). `rfofs_add_fof`/`rfofs_kill` return 0 on
 success, -1 for a null/invalid handle, -2 if the shared request/kill ring is
 momentarily full (retry). `RfofsStats` holds `too_late`, `too_early`,
 `slot_full`, `queue_size`, `add_fof_calls`, `n_slots`,
-`slot_offset_histogram`, and `max_slot_occupancy` — see
-[`STATS.md`](STATS.md) for what each field means and how to read them
+`slot_offset_histogram`, `max_slot_occupancy`, and `ingress_max_usage` —
+see [`STATS.md`](STATS.md) for what each field means and how to read them
 together. `rfofs_get_stats` writes at most `out_size` bytes and returns its
 own `sizeof(RfofsStats)`, so a caller whose struct definition falls behind
 this library's degrades to missing new fields instead of a buffer overflow

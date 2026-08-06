@@ -313,7 +313,8 @@ pub struct QueueStats {
     /// `slot_full`/successfully-admitted counts (the histogram's sum) shows
     /// how many submitted onsets never even made it into the wheel — e.g.
     /// `main.rs`'s bridging thread silently dropping an entry when the
-    /// wheel's ingress ring is full, which has no counter of its own.
+    /// wheel's ingress ring is full (see `ingress_max_usage` for that
+    /// ring's occupancy, though not this specific drop count).
     pub add_fof_calls: AtomicU64,
     /// Histogram of how many slots ahead of the wheel's current slot each
     /// successfully admitted event landed in — see [`MAX_SLOTS`]. Lets an
@@ -332,6 +333,21 @@ pub struct QueueStats {
     /// against `slot_full` — a slot approaching capacity but never actually
     /// full is a warning sign this counter alone would miss.
     pub max_slot_occupancy: AtomicU64,
+    /// High-water mark of how many entries have ever sat in the SPSC
+    /// ingress ring (`main.rs`'s `--ingress-capacity`, the ring
+    /// `TimeWheelProducer`/`TimeWheelConsumer` wrap — see `time_wheel`) at
+    /// once, sampled once per [`TimeWheelConsumer::drain_block_safe`] call,
+    /// right before that call drains anything. Since the ring only ever
+    /// fills between consecutive `drain_block_safe` calls (only the
+    /// bridging thread pushes; only `drain_block_safe` pops) and is only
+    /// ever drained *during* one, sampling at that exact moment is the true
+    /// local peak for the interval since the previous call — no polling in
+    /// between is needed to avoid missing a spike. A single `Consumer::
+    /// slots()` read (one atomic load) plus a `fetch_max`, so this costs
+    /// about the same as `max_slot_occupancy`. Like that field, this is a
+    /// peak, not a live gauge — it never decreases short of an explicit
+    /// [`QueueStats::reset`].
+    pub ingress_max_usage: AtomicU64,
 }
 
 impl Default for QueueStats {
@@ -344,6 +360,7 @@ impl Default for QueueStats {
             add_fof_calls: AtomicU64::new(0),
             slot_offset_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
             max_slot_occupancy: AtomicU64::new(0),
+            ingress_max_usage: AtomicU64::new(0),
         }
     }
 }
@@ -368,6 +385,7 @@ impl QueueStats {
             bucket.store(0, Ordering::Relaxed);
         }
         self.max_slot_occupancy.store(0, Ordering::Relaxed);
+        self.ingress_max_usage.store(0, Ordering::Relaxed);
     }
 }
 
@@ -482,6 +500,16 @@ impl TimeWheelConsumer {
     /// backward jump is now far in the future — reliably misclassifying a
     /// perfectly valid onset as [`RejectReason::TooLate`].
     pub fn drain_block_safe(&mut self, block_start: u64, block_size: u64, out: &mut Vec<FofParams>) {
+        // Sampled before draining anything: the ring only fills between
+        // `drain_block_safe` calls (the bridging thread is the sole
+        // producer) and only empties during one (this method is the sole
+        // consumer), so its occupancy right now is exactly the peak for the
+        // interval since the previous call — no mid-interval polling needed.
+        #[cfg(feature = "statistics")]
+        if let Some(stats) = self.stats {
+            stats.ingress_max_usage.fetch_max(self.rx.slots() as u64, Ordering::Relaxed);
+        }
+
         self.wheel.advance(block_start, out);
 
         let admit_before = self.wheel.wheel_time() + self.wheel.horizon();
@@ -927,6 +955,29 @@ mod tests {
         out.clear();
         rx.drain_block_safe(10, 10, &mut out);
         assert_eq!(stats.max_slot_occupancy.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn drain_block_safe_tracks_ingress_max_usage_high_water_mark() {
+        let (mut tx, mut rx) = time_wheel(16, 8, 16, 8); // ingress_capacity=16, horizon=128
+        let stats: &'static QueueStats = Box::leak(Box::default());
+        rx.attach_stats(stats);
+
+        // Three entries sit in the ingress ring before the first drain.
+        tx.push(params(1)).unwrap();
+        tx.push(params(2)).unwrap();
+        tx.push(params(3)).unwrap();
+        let mut out = Vec::new();
+        rx.drain_block_safe(0, 16, &mut out);
+        assert_eq!(stats.ingress_max_usage.load(Ordering::Relaxed), 3);
+
+        // Only one entry sits in the ring before the second drain — the
+        // high-water mark must not drop back down to match it.
+        tx.push(params(17)).unwrap();
+        out.clear();
+        rx.drain_block_safe(16, 16, &mut out);
+        assert_eq!(stats.ingress_max_usage.load(Ordering::Relaxed), 3);
     }
 
     #[test]

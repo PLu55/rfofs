@@ -1,13 +1,13 @@
 # Reading `rfofs`'s scheduling statistics
 
-`rfofs` can track a set of counters describing how well FOF onsets are
-flowing through its admission pipeline — the shared ingress ring, the
-per-block admission window, and the timing wheel that holds scheduled-but-
-not-yet-fired onsets (see `src/queue.rs`'s `Wheel`/`TimeWheelConsumer` for
-the mechanics). This document explains what each counter means and how to
-read them together to diagnose scheduling problems and performance. It's aimed at anyone
-calling `rfofs_get_stats` from `rfofs-client` — the field names below match
-`RfofsStats` in [`rfofs_client.h`](rfofs_client.h) exactly.
+`rfofs` can track a set of counters describing how well FOF onsets are flowing
+through its admission pipeline — the shared ingress ring, the per-block
+admission window, and the timing wheel that holds scheduled-but- not-yet-fired
+onsets (see `src/queue.rs`'s `Wheel`/`TimeWheelConsumer` for the mechanics).
+This document explains what each counter means and how to read them together to
+diagnose scheduling problems and performance. It's aimed at anyone calling
+`rfofs_get_stats` from `rfofs-client` — the field names below match `RfofsStats`
+in [`rfofs_client.h`](rfofs_client.h) exactly.
 
 ## Turning stats on
 
@@ -59,9 +59,9 @@ if (full_size > (int64_t)sizeof(out)) {
   ([too-late _uint64] [too-early _uint64] [slot-full _uint64]
    [queue-size _uint64] [add-fof-calls _uint64] [n-slots _uint64]
    [slot-offset-histogram (_array _uint64 RFOFS-MAX-SLOTS)]
-   [max-slot-occupancy _uint64]))
+   [max-slot-occupancy _uint64] [ingress-max-usage _uint64]))
 
-(define out (make-RfofsStats 0 0 0 0 0 0 (make-vector RFOFS-MAX-SLOTS 0) 0))
+(define out (make-RfofsStats 0 0 0 0 0 0 (make-vector RFOFS-MAX-SLOTS 0) 0 0))
 (define full-size (rfofs_get_stats handle out (ctype-sizeof _RfofsStats)))
 ```
 
@@ -81,16 +81,23 @@ next to your `RfofsStats` allocation.
 
 ## The pipeline these counters describe
 
-An onset submitted via `rfofs_add_fof` travels through three stages before
-it ever fires:
+An onset submitted via `rfofs_add_fof` travels through two SPSC rings and a
+timing wheel before it ever fires:
 
-1. **The shared ingress ring** — `rfofs_add_fof` pushes into a small SPSC
-   ring that a non-realtime bridging thread drains.
-2. **Admission into the wheel** — the bridging thread hands each entry to
-   the audio thread's timing wheel once its `start_sample` falls within the
-   wheel's current horizon. This is where `too_late`, `too_early`, and
-   `slot_full` are decided.
-3. **The wheel itself** — admitted onsets sit in a slot (a bucket of
+1. **The client ring** — `rfofs_add_fof` pushes into a small, fixed-capacity
+   SPSC ring living in shared memory (`shm.rs`'s `fof_ring`) that a
+   non-realtime bridging thread drains. Its capacity isn't CLI-configurable
+   and nothing here currently tracks its occupancy — only that pushes into
+   it happened at all, via `add_fof_calls`.
+2. **The wheel's ingress ring** — for each entry it pops from the client
+   ring, the bridging thread pushes into a *second* SPSC ring
+   (`--ingress-capacity`, default 4096) that the audio thread drains once
+   per block. `ingress_max_usage` tracks this ring's occupancy.
+3. **Admission into the wheel** — draining the ingress ring, the audio
+   thread admits each entry into the timing wheel once its `start_sample`
+   falls within the wheel's current horizon. This is where `too_late`,
+   `too_early`, and `slot_full` are decided.
+4. **The wheel itself** — admitted onsets sit in a slot (a bucket of
    onsets sharing a `block_size`-sized time window) until the wheel's clock
    reaches it, at which point the whole slot fires together.
 
@@ -106,8 +113,10 @@ Every counter below belongs to one of these stages.
   everything else: compare it against `too_late + too_early + slot_full`
   plus the histogram's sum (§ below) to see how many submitted onsets never
   made it into the wheel at all — e.g. the bridging thread silently
-  dropping an entry because its own ingress ring was full, which has no
-  counter of its own.
+  dropping an entry because the wheel's ingress ring was full when it tried
+  to push into it. `ingress_max_usage` tells you how close that ring came
+  to full, but not whether — or how often — a push actually failed; that
+  specific drop still has no counter of its own.
 
 - **`too_late`** — count of onsets rejected because their `start_sample`
   had already fallen behind the wheel's clock by the time they were
@@ -163,6 +172,21 @@ Every counter below belongs to one of these stages.
   `slot_capacity` with `slot_full` still at 0 is an early warning that a
   burst of simultaneous onsets is about to start being rejected, even
   though none have been yet.
+
+- **`ingress_max_usage`** — high-water mark of how many entries have ever
+  sat in the wheel's ingress ring at once (stage 2 above — the ring between
+  the bridging thread and the audio thread, not the client ring
+  `rfofs_add_fof` pushes into). Sampled once per audio block, right before
+  that block drains anything, which is exactly the ring's peak occupancy
+  for the interval since the previous block (see `QueueStats::
+  ingress_max_usage`'s doc comment in `src/queue.rs` for why that timing is
+  exact and not just a convenient approximation). Same peak-not-gauge
+  behavior as `max_slot_occupancy`: never drops back down on its own. Read
+  it alongside `--ingress-capacity` (not itself exposed in `RfofsStats`):
+  a value approaching that capacity means the audio thread isn't draining
+  the ring fast enough to keep up with how quickly onsets are arriving —
+  the fix is either a larger `--ingress-capacity` or investigating why
+  blocks are taking too long, not a change on the submitting client's side.
 
 ## Resetting
 

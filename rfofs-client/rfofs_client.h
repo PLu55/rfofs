@@ -62,6 +62,15 @@ typedef struct RfofsStats {
      * call — never decreases on its own. Compare against slot_full to see
      * how close scheduling has come to rejecting onsets outright. */
     uint64_t max_slot_occupancy;
+    /* High-water mark of how many entries have ever sat in the server's SPSC
+     * ingress ring (--ingress-capacity, not itself exposed here) — the ring
+     * carrying FOF onsets from the control-plane bridging thread into the
+     * onset time wheel — at once, since the server started or the last
+     * rfofs_reset_stats() call. A peak, sampled once per audio block, not a
+     * live gauge; never decreases on its own. A value approaching
+     * --ingress-capacity is an early warning that onsets are arriving faster
+     * than the bridging thread can drain them into the wheel. */
+    uint64_t ingress_max_usage;
 } RfofsStats;
 
 /* Attempt to attach to an already-running rfofs's control plane.
