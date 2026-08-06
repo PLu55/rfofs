@@ -93,17 +93,19 @@ fn main() {
         add_fof_calls: 0,
         n_slots: 0,
         slot_offset_histogram: [0; RFOFS_MAX_SLOTS],
+        max_slot_occupancy: 0,
     };
     let rc = unsafe { rfofs_get_stats(handle, &mut stats) };
     println!(
         "rfofs_get_stats -> {rc}: too_late={} too_early={} slot_full={} queue_size={} \
-         add_fof_calls={} n_slots={}",
+         add_fof_calls={} n_slots={} max_slot_occupancy={}",
         stats.too_late,
         stats.too_early,
         stats.slot_full,
         stats.queue_size,
         stats.add_fof_calls,
-        stats.n_slots
+        stats.n_slots,
+        stats.max_slot_occupancy
     );
     // Only print non-zero buckets — most of the histogram's RFOFS_MAX_SLOTS
     // buckets will be empty for a smoke test this short.

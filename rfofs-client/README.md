@@ -35,9 +35,10 @@ int32_t  rfofs_reset_stats(void* handle);
 segment doesn't match this build). `rfofs_add_fof`/`rfofs_kill` return 0 on
 success, -1 for a null/invalid handle, -2 if the shared request/kill ring is
 momentarily full (retry). `RfofsStats` holds `too_late`, `too_early`,
-`slot_full`, `queue_size`, `add_fof_calls`, `n_slots`, and
-`slot_offset_histogram` — see `rfofs::queue::QueueStats` for what each
-counts. `rfofs_reset_stats` zeroes all of them.
+`slot_full`, `queue_size`, `add_fof_calls`, `n_slots`,
+`slot_offset_histogram`, and `max_slot_occupancy` — see
+[`STATS.md`](STATS.md) for what each field means and how to read them
+together. `rfofs_reset_stats` zeroes all of them.
 
 ## Racket usage
 

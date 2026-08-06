@@ -56,6 +56,11 @@ typedef struct RfofsStats {
      * assuming it always spans RFOFS_MAX_SLOTS. */
     uint64_t n_slots;
     uint64_t slot_offset_histogram[RFOFS_MAX_SLOTS];
+    /* High-water mark of how many FOFs have ever occupied a single wheel
+     * slot at once, since the server started or the last rfofs_reset_stats()
+     * call — never decreases on its own. Compare against slot_full to see
+     * how close scheduling has come to rejecting onsets outright. */
+    uint64_t max_slot_occupancy;
 } RfofsStats;
 
 /* Attempt to attach to an already-running rfofs's control plane.

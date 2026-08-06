@@ -75,6 +75,14 @@ pub struct RfofsStats {
     /// (`RFOFS_MAX_SLOTS - 1`), which is an overflow for everything at or
     /// beyond that many slots ahead. See `rfofs::queue::MAX_SLOTS`.
     pub slot_offset_histogram: [u64; RFOFS_MAX_SLOTS],
+    /// High-water mark of how many FOFs have ever occupied a single wheel
+    /// slot at once, since the server started or the last
+    /// [`rfofs_reset_stats`] call — never decreases on its own. Compare
+    /// against the slot capacity `M` (not currently exposed here) or
+    /// against `slot_full` to see how close scheduling has come to
+    /// rejecting onsets outright. See
+    /// `rfofs::queue::QueueStats::max_slot_occupancy`.
+    pub max_slot_occupancy: u64,
 }
 
 /// Attempt to attach to an already-running `rfofs`'s control plane.
@@ -348,6 +356,7 @@ pub unsafe extern "C" fn rfofs_get_stats(handle: *mut ClientHandle, out: *mut Rf
         add_fof_calls: stats.add_fof_calls.load(std::sync::atomic::Ordering::Relaxed),
         n_slots: handle.shm.block().n_slots() as u64,
         slot_offset_histogram,
+        max_slot_occupancy: stats.max_slot_occupancy.load(std::sync::atomic::Ordering::Relaxed),
     };
     unsafe { out.write(snapshot) };
     0

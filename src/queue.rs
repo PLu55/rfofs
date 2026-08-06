@@ -128,12 +128,16 @@ impl<T> Wheel<T> {
 
     /// Schedule `event` to fire when the wheel's clock reaches `deadline`.
     ///
-    /// On success, returns `slot_delta` — how many slots ahead of the
-    /// wheel's current slot the event landed in (0 means the currently
-    /// active slot). Rejects (returning the event back) if `deadline` is
+    /// On success, returns `(slot_delta, slot_len)` — `slot_delta` is how
+    /// many slots ahead of the wheel's current slot the event landed in (0
+    /// means the currently active slot); `slot_len` is that slot's
+    /// occupancy immediately after this push (i.e. including `event`),
+    /// handed back so a caller tracking a high-water mark (see
+    /// `QueueStats::max_slot_occupancy`) doesn't need a second `Vec::len()`
+    /// call of its own. Rejects (returning the event back) if `deadline` is
     /// already behind the wheel's clock, at or beyond the horizon, or its
     /// target slot is already at capacity `M`.
-    fn schedule(&mut self, event: T, deadline: u64) -> Result<u64, (T, RejectReason)> {
+    fn schedule(&mut self, event: T, deadline: u64) -> Result<(u64, usize), (T, RejectReason)> {
         let now = self.wheel_time();
         if deadline < now {
             return Err((event, RejectReason::TooLate)); // overdue — ignored
@@ -150,7 +154,7 @@ impl<T> Wheel<T> {
             return Err((event, RejectReason::SlotFull)); // slot full — ignored
         }
         slot.push(event);
-        Ok(slot_delta)
+        Ok((slot_delta, slot.len()))
     }
 
     /// Advance the wheel's clock to `now`, firing (draining, in order)
@@ -317,6 +321,17 @@ pub struct QueueStats {
     /// near bucket 0) or scheduled well ahead (mass in higher buckets, or
     /// the overflow one).
     pub slot_offset_histogram: [AtomicU64; MAX_SLOTS],
+    /// High-water mark of how many FOFs have ever occupied a single wheel
+    /// slot at once. Updated with a single `fetch_max` against the slot
+    /// length `Wheel::schedule` already computed for its own capacity
+    /// check — no extra pass over the wheel — so this stays as cheap as any
+    /// other counter here. Unlike `queue_size`, this never decreases (short
+    /// of an explicit [`QueueStats::reset`]): it's a peak, not a live
+    /// gauge, letting an external reader see how close slots have come to
+    /// `slot_capacity` (`M`) without having to catch it in the act. Compare
+    /// against `slot_full` — a slot approaching capacity but never actually
+    /// full is a warning sign this counter alone would miss.
+    pub max_slot_occupancy: AtomicU64,
 }
 
 impl Default for QueueStats {
@@ -328,6 +343,7 @@ impl Default for QueueStats {
             queue_size: AtomicU64::new(0),
             add_fof_calls: AtomicU64::new(0),
             slot_offset_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+            max_slot_occupancy: AtomicU64::new(0),
         }
     }
 }
@@ -351,6 +367,7 @@ impl QueueStats {
         for bucket in &self.slot_offset_histogram {
             bucket.store(0, Ordering::Relaxed);
         }
+        self.max_slot_occupancy.store(0, Ordering::Relaxed);
     }
 }
 
@@ -478,9 +495,10 @@ impl TimeWheelConsumer {
                 #[cfg(feature = "statistics")]
                 if let Some(stats) = self.stats {
                     match result {
-                        Ok(slot_delta) => {
+                        Ok((slot_delta, slot_len)) => {
                             let bucket = (slot_delta as usize).min(MAX_SLOTS - 1);
                             stats.slot_offset_histogram[bucket].fetch_add(1, Ordering::Relaxed);
+                            stats.max_slot_occupancy.fetch_max(slot_len as u64, Ordering::Relaxed);
                         }
                         Err((_, reason)) => {
                             let counter = match reason {
@@ -887,6 +905,28 @@ mod tests {
         rx.drain_block_safe(0, 10, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(stats.slot_full.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn drain_block_safe_tracks_max_slot_occupancy_high_water_mark() {
+        let (mut tx, mut rx) = time_wheel(16, 4, 10, 8); // slot_capacity = 8
+        let stats: &'static QueueStats = Box::leak(Box::default());
+        rx.attach_stats(stats);
+
+        // Two events land in the same slot ([0,10)).
+        tx.push(params(1)).unwrap();
+        tx.push(params(2)).unwrap();
+        let mut out = Vec::new();
+        rx.drain_block_safe(0, 10, &mut out);
+        assert_eq!(stats.max_slot_occupancy.load(Ordering::Relaxed), 2);
+
+        // A later slot only ever holds one event — the high-water mark must
+        // not drop back down to match it.
+        tx.push(params(11)).unwrap();
+        out.clear();
+        rx.drain_block_safe(10, 10, &mut out);
+        assert_eq!(stats.max_slot_occupancy.load(Ordering::Relaxed), 2);
     }
 
     #[test]
