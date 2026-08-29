@@ -1,7 +1,8 @@
 //! Cross-process control plane: a POSIX shared-memory segment carrying two
-//! SPSC ring buffers (new-FOF requests, kill requests) plus a live stats
-//! block, so an external process (e.g. a Racket script via the `rfofs-client`
-//! cdylib) can control an already-running `rfofs` JACK process.
+//! lock-free MPSC ring buffers (new-FOF requests, kill requests) plus a live
+//! stats block, so an external process (e.g. a Racket script via the
+//! `rfofs-client` cdylib) can control an already-running `rfofs` JACK
+//! process.
 //!
 //! This module only implements the process-boundary hop. Once inside
 //! `rfofs`, entries are handed to the existing `TimeWheelProducer`/
@@ -13,25 +14,43 @@
 //! `AtomicU64`/`AtomicU32` are lock-free on x86_64 Linux and operate on real
 //! cache-coherent physical memory — the same atomic instructions work
 //! correctly regardless of which process's virtual mapping touches them.
-//! Each `Ring`'s data slots are plain (non-atomic) memory, protected by the
-//! head/tail atomics' Acquire/Release ordering — the same technique `rtrb`
-//! itself uses internally for its SPSC queues, just hand-rolled here because
-//! `rtrb`'s ring buffers are heap-allocated and can't be placed in
-//! externally-mapped memory. Soundness depends on genuinely single-producer/
-//! single-consumer use of each `Ring` (one process only ever pushes, the
-//! other only ever pops) — this module does not support multiple concurrent
-//! clients.
+//! Each `Ring` is a bounded multi-producer/single-consumer queue (Dmitry
+//! Vyukov's "stamped slot" algorithm — the same technique
+//! `crossbeam-queue::ArrayQueue` uses internally, hand-rolled here because
+//! that crate's buffer is heap-allocated and can't be placed in
+//! externally-mapped memory, the same reason `rtrb` couldn't be used
+//! directly either). Every slot carries its own sequence number gating
+//! producer-write and consumer-read, so any number of producer *threads*
+//! within one process can call [`SharedControlBlock::try_push_fof`]/
+//! [`try_push_kill`] concurrently on the same `Ring` without external
+//! synchronization — see `Ring::try_push`'s doc comment for the correctness
+//! argument. The consumer side is still only ever one thread in practice
+//! (`rfofs`'s bridging thread), though the algorithm itself doesn't require
+//! that. Multiple simultaneously *attached* client processes sharing one
+//! server remain a distinct, unsupported case — nothing here arbitrates
+//! across process boundaries, only across threads of whichever process is
+//! currently producing/consuming.
+//!
+//! [`try_push_kill`]: SharedControlBlock::try_push_kill
 
 use std::cell::UnsafeCell;
 use std::ffi::CString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::fof::{FofKillRequest, FofParams};
 use crate::queue::QueueStats;
 
 const MAGIC: u64 = 0x5246_4F46_535F_4331; // arbitrary constant, checked on attach
-const VERSION: u32 = 1;
+// Bumped from 1: `Ring<T, CAP>`'s wire layout changed (head/tail counters ->
+// enqueue_pos/dequeue_pos plus a per-slot sequence number interleaved with
+// each payload) when it became a lock-free multi-producer ring. An old-layout
+// server and a freshly-rebuilt client (or vice versa) must refuse to attach
+// rather than silently misinterpret each other's bytes — `ClientShm::attach`
+// already rejects on a version mismatch, so this is free insurance via a
+// mechanism that already exists for exactly this.
+const VERSION: u32 = 2;
 const FOF_CAP: usize = 4096; // mirrors main.rs's existing wheel ingress_capacity
 const KILL_CAP: usize = 256; // mirrors main.rs's existing kill_queue capacity
 pub const SHM_NAME: &str = "/rfofs_ctl";
@@ -42,57 +61,200 @@ pub const SHM_NAME: &str = "/rfofs_ctl";
 pub const SHM_NAME_ENV: &str = "RFOFS_SHM_NAME";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Cross-process SPSC ring buffer
+// Cross-process lock-free MPSC ring buffer
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A fixed-capacity single-producer/single-consumer ring buffer meant to be
-/// embedded directly inside shared memory. `head`/`tail` are monotonically
-/// increasing counters (never reduced modulo `CAP` themselves — only the
-/// slot index is); this mirrors the well-known lock-free SPSC ring pattern.
+/// One slot in a [`Ring`]: a payload cell gated by its own sequence number.
+///
+/// For a slot at index `i`, "lap" `L` corresponds to absolute position
+/// `pos = i + L*CAP`. `seq` cycles between two states relative to that:
+/// `seq == pos` means the slot is free for a producer to claim lap `L`;
+/// `seq == pos + 1` means it's published, ready for the consumer to read
+/// lap `L`. After the consumer reads it, it stores `seq = pos + CAP`, which
+/// is exactly the "free for lap `L+1`" value at that same index — the
+/// producer/consumer handoff is exact across every wraparound, not just the
+/// first lap (which [`Ring::init`] establishes directly).
 #[repr(C)]
-struct Ring<T: Copy, const CAP: usize> {
-    head: AtomicU64,
-    tail: AtomicU64,
-    slots: [UnsafeCell<T>; CAP],
+struct Slot<T> {
+    seq: AtomicU64,
+    value: UnsafeCell<MaybeUninit<T>>,
 }
 
-// SAFETY: `Ring` is only ever shared between exactly one producer and one
-// consumer (enforced by which process calls which method, not by the type
-// system — see module doc). The `UnsafeCell` slots are only read/written
-// under the protection of `head`/`tail`'s Acquire/Release ordering, exactly
-// as a single-producer/single-consumer discipline requires.
+/// A fixed-capacity multi-producer/single-consumer ring buffer meant to be
+/// embedded directly inside shared memory. Implements Dmitry Vyukov's
+/// bounded MPMC "stamped slot" algorithm (the same technique
+/// `crossbeam-queue::ArrayQueue` uses internally) — written in its general
+/// MPMC form (a CAS-based claim on both the producer and consumer side)
+/// even though every `Ring` in this codebase only ever has one consumer
+/// thread (`rfofs`'s bridging thread): the CAS costs nothing extra when
+/// uncontended, and matching a well-known, externally-auditable reference
+/// algorithm exactly is safer than a hand-simplified single-consumer
+/// variant with its own, less-vetted correctness argument.
+///
+/// `enqueue_pos`/`dequeue_pos` are monotonically increasing counters (never
+/// reduced modulo `CAP` themselves — only the slot index is), same as the
+/// previous head/tail design; what's different is that admission is no
+/// longer serialized through one global pair of counters guarding plain
+/// memory — each slot's own `seq` gates it independently, so producers only
+/// ever contend on a single CAS of `enqueue_pos` (cheap, no syscall even
+/// under contention) rather than on a full claim-write-publish critical
+/// section.
+///
+/// # Required starting state
+/// Unlike the old head/tail design, all-zero memory is NOT a valid starting
+/// state: every slot's `seq` must start at its own index (`0..CAP`), not
+/// all-zero (which is only correct for slot 0). [`Ring::init`] (production,
+/// in place on already-`mmap`'d memory) and the test-only `Ring::new`
+/// (ordinary Rust values) both establish this; nothing else does.
+#[repr(C)]
+struct Ring<T: Copy, const CAP: usize> {
+    enqueue_pos: AtomicU64,
+    dequeue_pos: AtomicU64,
+    slots: [Slot<T>; CAP],
+}
+
+// SAFETY: every access to a slot's `value` is gated by that *same slot's*
+// `seq` atomic, not by any single-producer/single-consumer discipline:
+//
+// - A producer only writes `value` after it alone has won the CAS that
+//   advances `enqueue_pos` from `pos` to `pos + 1` in `try_push` — CAS
+//   success is unique per `pos`, so no two producers ever believe they own
+//   the same `(slot, lap)` pair, hence never write the same slot
+//   concurrently.
+// - A producer only *publishes* that write via a Release store of
+//   `seq = pos + 1`. The consumer only treats a slot as readable once its
+//   own Acquire load observes `seq == pos + 1`; that Acquire load
+//   synchronizes-with the producer's Release store, so the consumer is
+//   guaranteed to observe the just-written payload, never a stale or
+//   half-written one — regardless of how many other producers are
+//   concurrently mid-write on *other* slots.
+// - Symmetrically, a consumer only reads `value` after winning the CAS on
+//   `dequeue_pos`, and only frees the slot (Release store of
+//   `seq = pos + CAP`) after that read completes — so a producer of the
+//   *next* lap cannot claim/overwrite the slot until that Release store is
+//   observed via its own Acquire load in `try_push`.
+//
+// This argument holds for any number of concurrent producers and any
+// number of concurrent consumers, so `Sync` is sound without a
+// single-producer/single-consumer discipline invariant.
 unsafe impl<T: Copy + Send, const CAP: usize> Sync for Ring<T, CAP> {}
 
 impl<T: Copy, const CAP: usize> Ring<T, CAP> {
-    /// Push `item`. Fails (returning it back) if the ring is full.
-    /// Must only be called from the single producer side.
-    fn try_push(&self, item: T) -> Result<(), T> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        if (tail.wrapping_sub(head) as usize) >= CAP {
-            return Err(item);
+    /// Build a ring in its correct starting state as an ordinary Rust
+    /// value, for tests only — production code never constructs a `Ring`
+    /// this way (it's placed directly into already-`mmap`'d memory by
+    /// `ServerShm::create`, then seeded in place via [`Ring::init`]).
+    #[cfg(test)]
+    fn new() -> Self {
+        Ring {
+            enqueue_pos: AtomicU64::new(0),
+            dequeue_pos: AtomicU64::new(0),
+            slots: std::array::from_fn(|i| Slot {
+                seq: AtomicU64::new(i as u64),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            }),
         }
-        // SAFETY: this slot is not readable by the consumer until `tail` is
-        // published below (Release), and no other producer can be writing
-        // here concurrently (single-producer discipline).
-        unsafe { *self.slots[(tail as usize) % CAP].get() = item };
-        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Seed every slot's sequence number to its own index and reset
+    /// `enqueue_pos`/`dequeue_pos` to `0` — the state this algorithm
+    /// requires, which plain zero-initialized (kernel-zero-filled) shared
+    /// memory does not satisfy on its own (only slot 0's zero-init `seq`
+    /// happens to be correct; every other slot's zero would make the ring
+    /// believe it's already full of stale data from a nonexistent prior
+    /// lap). Called explicitly by `ServerShm::create`, in place on the
+    /// freshly-mapped segment, before `ready` is published — mirrors how
+    /// `magic`/`version` are set explicitly there today.
+    ///
+    /// # Safety
+    /// Caller must ensure no other thread can observe or call
+    /// [`try_push`](Self::try_push)/[`try_pop`](Self::try_pop) until this
+    /// call returns *and* the creator has finished its own `ready`
+    /// publication handshake. Calling this concurrently with, or after,
+    /// real use breaks the invariants those methods' `unsafe` blocks rely
+    /// on — genuine soundness-affecting misuse, not just a logic bug,
+    /// hence `unsafe` despite the body only touching atomics.
+    unsafe fn init(&self) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            slot.seq.store(i as u64, Ordering::Relaxed);
+        }
+        self.enqueue_pos.store(0, Ordering::Relaxed);
+        self.dequeue_pos.store(0, Ordering::Relaxed);
+    }
+
+    /// Push `item`. Fails (returning it back) if the ring is full. Safe to
+    /// call concurrently from any number of producer threads on the same
+    /// `Ring` — no external synchronization needed.
+    fn try_push(&self, item: T) -> Result<(), T> {
+        let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[(pos as usize) % CAP];
+            let seq = slot.seq.load(Ordering::Acquire);
+            // Difference between what this slot is currently stamped with
+            // and the lap we're trying to claim. Always fits `i64` for
+            // every state this algorithm can reach (bounded by small
+            // multiples of CAP) even though `seq`/`pos` are `u64`.
+            let diff = seq.wrapping_sub(pos) as i64;
+            if diff == 0 {
+                // Slot is free for this lap — try to claim position `pos`.
+                match self.enqueue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => pos = cur,
+                }
+            } else if diff < 0 {
+                // Consumer hasn't freed this lap's slot yet — ring is full.
+                return Err(item);
+            } else {
+                // Another producer already claimed this position ahead of
+                // our stale `pos` — resync and retry.
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+        let slot = &self.slots[(pos as usize) % CAP];
+        // SAFETY: we alone hold the claim on `pos` (won the CAS above), so
+        // no other producer can be writing this slot concurrently, and the
+        // consumer cannot yet observe it (its Acquire gate on `seq` isn't
+        // satisfied until the Release store below).
+        unsafe { (*slot.value.get()).write(item) };
+        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
         Ok(())
     }
 
-    /// Pop the oldest item, if any. Must only be called from the single
-    /// consumer side.
+    /// Pop the oldest item, if any.
     fn try_pop(&self) -> Option<T> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head == tail {
-            return None;
+        let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[(pos as usize) % CAP];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as i64;
+            if diff == 0 {
+                match self.dequeue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => pos = cur,
+                }
+            } else if diff < 0 {
+                return None; // empty
+            } else {
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            }
         }
-        // SAFETY: this slot was published by the producer's Release store
-        // to `tail`, observed above via Acquire; no other consumer can be
-        // reading here concurrently (single-consumer discipline).
-        let item = unsafe { *self.slots[(head as usize) % CAP].get() };
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        let slot = &self.slots[(pos as usize) % CAP];
+        // SAFETY: we alone hold the claim on `pos`; `seq == pos + 1` was
+        // observed via Acquire, synchronizing-with the producer's Release
+        // store of that same value, so `value` is guaranteed initialized
+        // and visible.
+        let item = unsafe { (*slot.value.get()).assume_init_read() };
+        slot.seq.store(pos.wrapping_add(CAP as u64), Ordering::Release);
         Some(item)
     }
 }
@@ -287,7 +449,8 @@ pub struct ServerShm {
 
 // SAFETY: the pointer refers to a `mmap`'d shared-memory region, not
 // process-local heap memory; all access to its contents is through atomics
-// or the single-producer/single-consumer-disciplined `Ring`s above.
+// or the lock-free `Ring`s above, sound under concurrent access per their
+// own `Sync` justification.
 unsafe impl Send for ServerShm {}
 unsafe impl Sync for ServerShm {}
 
@@ -354,10 +517,15 @@ impl ServerShm {
 
         let ptr = addr as *mut SharedControlBlock;
         // SAFETY: freshly `ftruncate`d shm pages are zero-filled by the
-        // kernel, so `head`/`tail`/`stats` all start at a valid all-zero
-        // state; only `magic`/`version` need explicit values, and `ready`
-        // must be set last (Release) so a concurrently-attaching client
-        // never observes `ready == 1` before magic/version are visible.
+        // kernel, so `stats` starts at a valid all-zero state, but the two
+        // `Ring`s do NOT — each slot's sequence number must start at its own
+        // index, not all-zero (see `Ring`'s doc comment), so `fof_ring`/
+        // `kill_ring` need their explicit `init()` below alongside
+        // `magic`/`version`/etc. `ready` must be set last (Release) so a
+        // concurrently-attaching client never observes `ready == 1` before
+        // everything else here is visible, and nothing else can be observing
+        // or calling into the rings until that handshake completes, so
+        // `init()`'s exclusivity requirement holds.
         unsafe {
             (*ptr).magic.store(MAGIC, Ordering::Relaxed);
             (*ptr).version.store(VERSION, Ordering::Relaxed);
@@ -366,6 +534,8 @@ impl ServerShm {
             (*ptr).n_slots.store(n_slots, Ordering::Relaxed);
             (*ptr).clock_mode.store(clock_mode, Ordering::Relaxed);
             (*ptr).stats_enabled.store(cfg!(feature = "statistics") as u32, Ordering::Relaxed);
+            (*ptr).fof_ring.init();
+            (*ptr).kill_ring.init();
             (*ptr).ready.store(1, Ordering::Release);
         }
 
@@ -498,11 +668,7 @@ mod tests {
 
     #[test]
     fn ring_push_pop_preserves_order_single_threaded() {
-        let ring: Ring<u64, 4> = Ring {
-            head: AtomicU64::new(0),
-            tail: AtomicU64::new(0),
-            slots: [const { UnsafeCell::new(0u64) }; 4],
-        };
+        let ring: Ring<u64, 4> = Ring::new();
         ring.try_push(1).unwrap();
         ring.try_push(2).unwrap();
         ring.try_push(3).unwrap();
@@ -514,11 +680,7 @@ mod tests {
 
     #[test]
     fn ring_rejects_push_when_full() {
-        let ring: Ring<u64, 2> = Ring {
-            head: AtomicU64::new(0),
-            tail: AtomicU64::new(0),
-            slots: [const { UnsafeCell::new(0u64) }; 2],
-        };
+        let ring: Ring<u64, 2> = Ring::new();
         ring.try_push(1).unwrap();
         ring.try_push(2).unwrap();
         assert_eq!(ring.try_push(3), Err(3));
@@ -532,15 +694,14 @@ mod tests {
     /// Exercises the exact Acquire/Release protocol real cross-process use
     /// relies on, but intra-process with two real OS threads sharing one
     /// `Ring` via a leaked `'static` reference — no actual shm segment
-    /// needed to validate the atomic choreography is correct.
+    /// needed to validate the atomic choreography is correct. Scoped to a
+    /// single producer: `Ring` only guarantees FIFO delivery order relative
+    /// to one producer's own pushes (see `ring_multi_producer_...` below
+    /// for what's guaranteed — and not — with more than one).
     #[test]
-    fn ring_cross_thread_producer_consumer_delivers_all_items_in_order() {
+    fn ring_single_producer_cross_thread_delivers_all_items_in_order() {
         const N: u64 = 20_000;
-        let ring: &'static Ring<u64, 64> = Box::leak(Box::new(Ring {
-            head: AtomicU64::new(0),
-            tail: AtomicU64::new(0),
-            slots: [const { UnsafeCell::new(0u64) }; 64],
-        }));
+        let ring: &'static Ring<u64, 64> = Box::leak(Box::new(Ring::new()));
 
         let producer = std::thread::spawn(move || {
             for i in 0..N {
@@ -565,6 +726,113 @@ mod tests {
         producer.join().unwrap();
         let received = consumer.join().unwrap();
         assert_eq!(received, (0..N).collect::<Vec<_>>());
+    }
+
+    /// Several producer threads racing `try_push` concurrently, one
+    /// consumer thread draining concurrently. Each pushed value encodes
+    /// `(thread_id, i)` into a single `u64` so loss, duplication, and torn/
+    /// corrupted payloads are all individually detectable from the
+    /// consumer's collected set — not just a count.
+    #[test]
+    fn ring_multi_producer_delivers_all_items_no_duplicates_no_corruption() {
+        const P: u64 = 8;
+        const N: u64 = 5_000;
+        fn encode(t: u64, i: u64) -> u64 {
+            (t << 32) | i
+        }
+
+        let ring: &'static Ring<u64, 64> = Box::leak(Box::new(Ring::new()));
+
+        let producers: Vec<_> = (0..P)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..N {
+                        while ring.try_push(encode(t, i)).is_err() {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let consumer = std::thread::spawn(move || {
+            let total = P * N;
+            let mut received = Vec::with_capacity(total as usize);
+            while (received.len() as u64) < total {
+                if let Some(item) = ring.try_pop() {
+                    received.push(item);
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            received
+        });
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        let received = consumer.join().unwrap();
+
+        assert_eq!(received.len() as u64, P * N, "every pushed item must be delivered exactly once");
+
+        // Every (t, i) pair appears exactly once, and each thread's own
+        // subsequence stays in the order it was pushed in (a real
+        // guarantee of this algorithm, not just "count matches").
+        let mut next_i_for_thread = vec![0u64; P as usize];
+        let mut seen = std::collections::HashSet::with_capacity(received.len());
+        for item in received {
+            let t = item >> 32;
+            let i = item & 0xFFFF_FFFF;
+            assert!(t < P, "decoded thread id {t} out of range — payload corrupted");
+            assert!(seen.insert(item), "duplicate delivery of ({t}, {i})");
+            assert_eq!(
+                i, next_i_for_thread[t as usize],
+                "thread {t}'s items arrived out of its own push order"
+            );
+            next_i_for_thread[t as usize] += 1;
+        }
+        assert!(next_i_for_thread.iter().all(|&i| i == N), "not every thread's items were all delivered");
+    }
+
+    /// Several producer threads racing `try_push` with nothing draining —
+    /// proves the CAS-based claim/full logic doesn't admit more than `CAP`
+    /// items under contention (nor spuriously reject when slots are
+    /// actually free).
+    #[test]
+    fn ring_multi_producer_respects_capacity_under_contention() {
+        const CAP: usize = 4;
+        const P: u64 = 8;
+        const ATTEMPTS_PER_THREAD: u64 = 500;
+
+        let ring: &'static Ring<u64, CAP> = Box::leak(Box::new(Ring::new()));
+
+        let producers: Vec<_> = (0..P)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut successes = Vec::new();
+                    for i in 0..ATTEMPTS_PER_THREAD {
+                        if ring.try_push((t << 32) | i).is_ok() {
+                            successes.push((t << 32) | i);
+                        }
+                    }
+                    successes
+                })
+            })
+            .collect();
+
+        let mut all_successes = Vec::new();
+        for p in producers {
+            all_successes.extend(p.join().unwrap());
+        }
+        assert_eq!(all_successes.len(), CAP, "exactly CAP pushes should succeed with nothing draining");
+
+        let mut drained = Vec::new();
+        while let Some(item) = ring.try_pop() {
+            drained.push(item);
+        }
+        all_successes.sort_unstable();
+        drained.sort_unstable();
+        assert_eq!(drained, all_successes, "drained values must match exactly what try_push reported as successful");
     }
 
     #[test]

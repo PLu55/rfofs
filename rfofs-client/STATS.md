@@ -81,14 +81,15 @@ next to your `RfofsStats` allocation.
 
 ## The pipeline these counters describe
 
-An onset submitted via `rfofs_add_fof` travels through two SPSC rings and a
+An onset submitted via `rfofs_add_fof` travels through two rings and a
 timing wheel before it ever fires:
 
 1. **The client ring** — `rfofs_add_fof` pushes into a small, fixed-capacity
-   SPSC ring living in shared memory (`shm.rs`'s `fof_ring`) that a
-   non-realtime bridging thread drains. Its capacity isn't CLI-configurable
-   and nothing here currently tracks its occupancy — only that pushes into
-   it happened at all, via `add_fof_calls`.
+   lock-free MPSC ring living in shared memory (`shm.rs`'s `fof_ring`) —
+   safe to push into concurrently from multiple threads on the same
+   handle — that a non-realtime bridging thread drains. Its capacity isn't
+   CLI-configurable and nothing here currently tracks its occupancy — only
+   that pushes into it happened at all, via `add_fof_calls`.
 2. **The wheel's ingress ring** — for each entry it pops from the client
    ring, the bridging thread pushes into a *second* SPSC ring
    (`--ingress-capacity`, default 4096) that the audio thread drains once

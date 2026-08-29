@@ -1,6 +1,6 @@
 use clap::Parser;
 use rfofs::clock::{ClockMode, FrameTimeMonotonizer};
-use rfofs::queue::{kill_queue, time_wheel, MAX_SLOTS};
+use rfofs::queue::{kill_queue, time_wheel, FofReorderQueue, MAX_SLOTS};
 use rfofs::shm::ServerShm;
 use rfofs::{PanMode, RfofsEngine};
 
@@ -149,6 +149,16 @@ fn main() {
         time_wheel(cli.ingress_capacity, cli.n_slots, block_size as u64, cli.slot_capacity);
     let (mut kill_tx, kill_rx) = kill_queue(256);
 
+    // Buffers FOFs arriving at the bridging thread out of start_sample
+    // order — e.g. from multiple client threads racing to submit
+    // concurrently through `rfofs-client` — and hands them to `wheel_tx` in
+    // guaranteed non-decreasing order, satisfying its ordering contract by
+    // construction regardless of arrival order. See `FofReorderQueue`.
+    // Horizon matches the wheel's own (`n_slots * block_size`); capacity
+    // reuses `--ingress-capacity` as a reasonable analogous bound.
+    let mut reorder_queue =
+        FofReorderQueue::new(cli.ingress_capacity, cli.n_slots as u64 * block_size as u64);
+
     // ── Control-plane shared memory ──────────────────────────────────────
     // Lets an external process (e.g. Racket via the rfofs-client cdylib)
     // submit FOFs/kills and read live stats. See rfofs::shm for the
@@ -161,6 +171,7 @@ fn main() {
         .expect("failed to create control-plane shm segment");
     let shm_block = shm.block();
     wheel_rx.attach_stats(&shm_block.stats);
+    reorder_queue.attach_stats(&shm_block.stats);
 
     // Register output ports.
     let mut out_ports: Vec<jack::Port<jack::AudioOut>> = (0..n_channels)
@@ -249,21 +260,29 @@ fn main() {
     // ── Control-plane bridging thread ────────────────────────────────────
     // Not real-time: forwards shared-memory requests from external clients
     // into the same TimeWheelProducer/KillQueueProducer the engine above was
-    // constructed with. A short sleep when both rings are empty avoids
-    // busy-spinning a whole core — FOF onsets are scheduled via start_sample
-    // ahead of time, so sub-millisecond latency here is a non-issue.
+    // constructed with. FOFs are staged through `reorder_queue` first (see
+    // its own doc comment) rather than pushed to `wheel_tx` directly, so
+    // `TimeWheelProducer`'s non-decreasing-start_sample contract holds even
+    // when multiple client threads raced to submit. Kills have no ordering
+    // requirement and go straight to `kill_tx` as before. A short sleep when
+    // no new requests arrived avoids busy-spinning a whole core — FOF onsets
+    // are scheduled via start_sample ahead of time, so sub-millisecond
+    // latency here is a non-issue.
     std::thread::spawn(move || {
         let block = shm.block();
         loop {
             let mut did_work = false;
             if let Some(p) = block.try_pop_fof() {
-                let _ = wheel_tx.push(p);
+                let _ = reorder_queue.push(p);
                 did_work = true;
             }
             if let Some(k) = block.try_pop_kill() {
                 let _ = kill_tx.push(k);
                 did_work = true;
             }
+            // Independent of whether new work just arrived: entries can
+            // become window-ready purely from the wheel's clock advancing.
+            reorder_queue.drain_ready(block.next_block_sample(), &mut wheel_tx);
             if !did_work {
                 std::thread::sleep(std::time::Duration::from_micros(500));
             }

@@ -1,6 +1,6 @@
 [package]
 name = "rfofs-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [lib]
@@ -9,3 +9,14 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rfofs = { path = ".." }
+
+[dev-dependencies]
+# POSIX shm_unlink for cleaning up the private control-plane segments the
+# integration tests / benches create (see tests/concurrent_threads.rs,
+# benches/add_fof.rs).
+libc = "0.2"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "add_fof"
+harness = false

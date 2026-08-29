@@ -4,9 +4,16 @@
 //! onsets, request early fade-outs (kills), and read live queue stats.
 //!
 //! Every function here takes an opaque `*mut ClientHandle` obtained from
-//! [`rfofs_connect`]. All functions are safe to call from any thread, but
-//! (per the scope of `rfofs::shm`) only one client process is expected to
-//! be attached to a given `rfofs` instance at a time.
+//! [`rfofs_connect`]. All functions — including [`rfofs_add_fof`] and
+//! [`rfofs_kill`] — are safe to call concurrently from multiple threads on
+//! the same handle: the underlying shared-memory ring (`rfofs::shm`'s
+//! `Ring`) is itself a lock-free multi-producer queue, so concurrent calls
+//! need no serialization on this side at all. Any resulting out-of-order
+//! `start_sample` arrival is corrected server-side (see `rfofs::queue::
+//! FofReorderQueue`) before it reaches the onset scheduler. (per the scope
+//! of `rfofs::shm`) only one client process is expected to be attached to a
+//! given `rfofs` instance at a time. [`rfofs_disconnect`] is the one
+//! exception to the "any thread, anytime" rule — see its own doc comment.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -95,6 +102,11 @@ pub struct RfofsStats {
     /// thread can drain them into the wheel. See
     /// `rfofs::queue::QueueStats::ingress_max_usage`.
     pub ingress_max_usage: u64,
+    /// Count of FOFs the server's reorder buffer (which corrects
+    /// out-of-order arrival from concurrent client threads/processes before
+    /// admitting onsets into the wheel) rejected because it was already at
+    /// capacity. See `rfofs::queue::QueueStats::reorder_rejected`.
+    pub reorder_rejected: u64,
 }
 
 /// Attempt to attach to an already-running `rfofs`'s control plane.
@@ -261,6 +273,13 @@ pub unsafe extern "C" fn rfofs_disconnect(handle: *mut ClientHandle) {
 /// exactly (see that type's doc comments): `id == 0` is fire-and-forget,
 /// nonzero ids are individually killable via [`rfofs_kill`].
 ///
+/// Safe to call concurrently from multiple threads on the same `handle` —
+/// the underlying shared-memory ring is itself a lock-free multi-producer
+/// queue, so no external synchronization is needed here — but if you hand
+/// out nonzero `id`s from more than one thread, coordinating so they stay
+/// unique is still the caller's responsibility (ids aren't scoped per
+/// thread or otherwise auto-allocated).
+///
 /// Returns 0 on success, -1 if `handle` is null, -2 if the shared request
 /// ring is full (the caller is submitting faster than rfofs can drain it —
 /// retry later).
@@ -308,8 +327,31 @@ pub unsafe extern "C" fn rfofs_add_fof(
     }
 }
 
+/// Peak value of the FOF envelope for a given `alpha`/`beta` pair — the
+/// same normalisation factor the engine divides by internally so that
+/// [`rfofs_add_fof`]'s `amp` is the grain's true peak amplitude
+/// (`rfofs::fof::fof_amax`).
+///
+/// Exposed for callers that want the raw un-normalised envelope peak, e.g.
+/// to reason about the gain the engine will apply for a given envelope
+/// shape, or to reproduce the engine's amplitude scaling offline. Returns
+/// 1.0 when `alpha * beta` is negligible (no normalisation applied) and 0.0
+/// for the pathological `alpha * beta > 10` case, which the engine treats
+/// as silence.
+///
+/// Takes no handle and touches no shared memory — a pure function of its
+/// two arguments, callable before [`rfofs_connect`] and from any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn rfofs_amax(alpha: f32, beta: f32) -> f32 {
+    rfofs::fof::fof_amax(alpha, beta)
+}
+
 /// Request an early fade-out on a tracked (nonzero-id) FOF. No-op on the
 /// engine side if `id` doesn't match any currently active FOF.
+///
+/// Safe to call concurrently from multiple threads on the same `handle` —
+/// the underlying shared-memory ring is itself a lock-free multi-producer
+/// queue, so no external synchronization is needed here.
 ///
 /// Returns 0 on success, -1 if `handle` is null, -2 if the shared kill ring
 /// is full.
@@ -420,6 +462,7 @@ pub unsafe extern "C" fn rfofs_get_stats(
         slot_offset_histogram,
         max_slot_occupancy: stats.max_slot_occupancy.load(std::sync::atomic::Ordering::Relaxed),
         ingress_max_usage: stats.ingress_max_usage.load(std::sync::atomic::Ordering::Relaxed),
+        reorder_rejected: stats.reorder_rejected.load(std::sync::atomic::Ordering::Relaxed),
     };
     // SAFETY: `out` is non-null (checked above) and the caller guarantees
     // it's writable for `out_size` bytes.
@@ -458,6 +501,7 @@ mod tests {
             slot_offset_histogram: [7; RFOFS_MAX_SLOTS],
             max_slot_occupancy: 8,
             ingress_max_usage: 9,
+            reorder_rejected: 10,
         }
     }
 

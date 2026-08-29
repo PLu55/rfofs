@@ -1,3 +1,4 @@
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -348,6 +349,14 @@ pub struct QueueStats {
     /// peak, not a live gauge — it never decreases short of an explicit
     /// [`QueueStats::reset`].
     pub ingress_max_usage: AtomicU64,
+    /// Count of FOFs rejected by a [`FofReorderQueue`] because it was
+    /// already at capacity when pushed — i.e. more entries were awaiting
+    /// admission into the wheel (buffered off the audio thread to absorb
+    /// out-of-order arrival from concurrent client threads/processes, see
+    /// `FofReorderQueue`) than it was configured to hold at once. Written
+    /// from `main.rs`'s bridging thread, not the audio thread — same
+    /// cross-thread-write shape as `add_fof_calls`.
+    pub reorder_rejected: AtomicU64,
 }
 
 impl Default for QueueStats {
@@ -361,6 +370,7 @@ impl Default for QueueStats {
             slot_offset_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
             max_slot_occupancy: AtomicU64::new(0),
             ingress_max_usage: AtomicU64::new(0),
+            reorder_rejected: AtomicU64::new(0),
         }
     }
 }
@@ -386,6 +396,7 @@ impl QueueStats {
         }
         self.max_slot_occupancy.store(0, Ordering::Relaxed);
         self.ingress_max_usage.store(0, Ordering::Relaxed);
+        self.reorder_rejected.store(0, Ordering::Relaxed);
     }
 }
 
@@ -397,6 +408,10 @@ impl QueueStats {
 /// `FofParams` in non-decreasing `start_sample` order: the consumer stops
 /// draining the ring buffer as soon as it sees an entry beyond its current
 /// admission window, assuming everything behind it is further out still.
+/// [`FofReorderQueue`] exists specifically to satisfy this by construction
+/// when the real upstream order can't be trusted (e.g. multiple client
+/// threads/processes submitting concurrently) — route through it rather
+/// than pushing here directly whenever that's the case.
 pub struct TimeWheelProducer {
     tx: Producer<FofParams>,
 }
@@ -550,6 +565,135 @@ impl TimeWheelConsumer {
         if let Some(stats) = self.stats {
             stats.queue_size.store(self.wheel.len() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FOF reorder queue
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Wraps a [`FofParams`] so a [`BinaryHeap`] can order entries by
+/// `start_sample` alone — `FofParams` itself has no `Ord`/`Eq` (its other
+/// fields, e.g. `f32`s, aren't totally ordered, and there's no reason to
+/// compare on them here). `Ord` is reversed against `start_sample` so the
+/// heap (a max-heap by default) pops the *smallest* `start_sample` first.
+struct HeapEntry(FofParams);
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.start_sample == other.0.start_sample
+    }
+}
+
+impl Eq for HeapEntry {}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.start_sample.cmp(&self.0.start_sample)
+    }
+}
+
+/// Buffers FOFs that may have arrived out of `start_sample` order — e.g.
+/// from multiple client threads/processes racing to submit concurrently
+/// (see `rfofs-client`'s per-`ClientHandle` push locks, which only make
+/// concurrent submission memory-safe, not ordered) — and hands them to a
+/// [`TimeWheelProducer`] in guaranteed non-decreasing order regardless of
+/// arrival order. That producer's ordering contract
+/// (`TimeWheelProducer`'s own doc comment) is then satisfied by
+/// construction: this is the only thing that ever calls its `push`.
+///
+/// Not audio-thread code — meant to live on a non-realtime thread (e.g.
+/// `main.rs`'s control-plane bridging thread), so an ordinary heap
+/// allocation here is fine.
+///
+/// Bounded to `capacity` entries; [`push`](Self::push) rejects
+/// (returning the entry back, and counting it via
+/// [`QueueStats::reorder_rejected`] if a stats sink is attached) once full,
+/// so a burst of far-future submissions can't grow this without limit.
+pub struct FofReorderQueue {
+    heap: BinaryHeap<HeapEntry>,
+    capacity: usize,
+    /// Matches the paired [`Wheel`]'s own horizon (`n_slots *
+    /// slot_duration`) — [`drain_ready`](Self::drain_ready) only forwards
+    /// entries within that same admission window ahead of whatever `now` it's
+    /// given, mirroring `drain_block_safe`'s own `admit_before` computation.
+    horizon: u64,
+    #[cfg(feature = "statistics")]
+    stats: Option<&'static QueueStats>,
+}
+
+impl FofReorderQueue {
+    pub fn new(capacity: usize, horizon: u64) -> Self {
+        FofReorderQueue {
+            heap: BinaryHeap::with_capacity(capacity),
+            capacity,
+            horizon,
+            #[cfg(feature = "statistics")]
+            stats: None,
+        }
+    }
+
+    /// Attach a stats sink — see [`TimeWheelConsumer::attach_stats`], same
+    /// shape. No-op when the `statistics` feature is disabled.
+    #[cfg(feature = "statistics")]
+    pub fn attach_stats(&mut self, stats: &'static QueueStats) {
+        self.stats = Some(stats);
+    }
+
+    #[cfg(not(feature = "statistics"))]
+    pub fn attach_stats(&mut self, _stats: &'static QueueStats) {}
+
+    /// Buffer `params` for later admission via [`drain_ready`](Self::drain_ready).
+    /// Rejects (returning it back) once `capacity` entries are already
+    /// buffered.
+    pub fn push(&mut self, params: FofParams) -> Result<(), FofParams> {
+        if self.heap.len() >= self.capacity {
+            #[cfg(feature = "statistics")]
+            if let Some(stats) = self.stats {
+                stats.reorder_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(params);
+        }
+        self.heap.push(HeapEntry(params));
+        Ok(())
+    }
+
+    /// Forward every buffered entry whose `start_sample` is within `now +
+    /// horizon` to `producer`, in increasing `start_sample` order — the
+    /// heap guarantees this regardless of the order entries were pushed in.
+    /// Entries still further out stay buffered for a later call.
+    ///
+    /// If `producer`'s own ring is full, the entry is put back and draining
+    /// stops for this call (retried on the next one) rather than losing it
+    /// or skipping ahead to a later entry out of order.
+    pub fn drain_ready(&mut self, now: u64, producer: &mut TimeWheelProducer) {
+        let admit_before = now + self.horizon;
+        while let Some(entry) = self.heap.peek() {
+            if entry.0.start_sample >= admit_before {
+                break;
+            }
+            // SAFETY-free: just popping what we peeked.
+            let HeapEntry(params) = self.heap.pop().unwrap();
+            if let Err(params) = producer.push(params) {
+                self.heap.push(HeapEntry(params));
+                break;
+            }
+        }
+    }
+
+    /// Current number of buffered (not yet admitted) entries.
+    pub fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heap.is_empty()
     }
 }
 
@@ -1112,6 +1256,86 @@ mod tests {
         // ...and it fires normally once the wheel's clock reaches it.
         rx.drain_block_safe(216, 16, &mut out);
         assert_eq!(out.iter().map(|p| p.start_sample).collect::<Vec<_>>(), [220]);
+    }
+
+    // ── FofReorderQueue ──────────────────────────────────────────────────────
+
+    #[test]
+    fn reorder_queue_drains_in_sorted_order_regardless_of_push_order() {
+        let (mut tx, mut rx) = time_wheel(8, 400, 16, 8); // horizon=6400, big enough
+        let mut q = FofReorderQueue::new(8, 6400);
+        // Pushed deliberately out of start_sample order.
+        q.push(params(50)).unwrap();
+        q.push(params(10)).unwrap();
+        q.push(params(30)).unwrap();
+
+        q.drain_ready(0, &mut tx);
+        assert_eq!(q.len(), 0);
+
+        // What landed in tx must be in sorted order regardless of push
+        // order — drain it back out via the wheel to observe it.
+        let mut out = Vec::new();
+        rx.drain_block_safe(0, 64, &mut out);
+        assert_eq!(
+            out.iter().map(|p| p.start_sample).collect::<Vec<_>>(),
+            [10, 30, 50]
+        );
+    }
+
+    #[test]
+    fn reorder_queue_defers_entries_beyond_horizon() {
+        let mut q = FofReorderQueue::new(8, 100); // horizon = 100
+        let (mut tx, _rx) = time_wheel(8, 4, 16, 8);
+        q.push(params(50)).unwrap(); // within [0, 100)
+        q.push(params(150)).unwrap(); // beyond horizon
+
+        q.drain_ready(0, &mut tx);
+        assert_eq!(q.len(), 1, "the far entry must stay buffered, not be dropped");
+        assert_eq!(tx.slots_available(), 7); // exactly one entry forwarded
+
+        // Once `now` advances far enough, the deferred entry is admitted too.
+        q.drain_ready(60, &mut tx);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn reorder_queue_rejects_push_beyond_capacity() {
+        let mut q = FofReorderQueue::new(2, 1000);
+        q.push(params(1)).unwrap();
+        q.push(params(2)).unwrap();
+        let err = q.push(params(3)).unwrap_err();
+        assert_eq!(err.start_sample, 3);
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "statistics")]
+    fn reorder_queue_counts_capacity_rejections_when_stats_attached() {
+        let mut q = FofReorderQueue::new(1, 1000);
+        let stats: &'static QueueStats = Box::leak(Box::default());
+        q.attach_stats(stats);
+
+        q.push(params(1)).unwrap();
+        assert!(q.push(params(2)).is_err());
+        assert_eq!(stats.reorder_rejected.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reorder_queue_retries_failed_producer_push_on_next_call() {
+        // Downstream ring capacity 1, so the second admission fails.
+        let mut q = FofReorderQueue::new(8, 1000);
+        let (mut tx, mut rx) = time_wheel(1, 4, 16, 8);
+        q.push(params(1)).unwrap();
+        q.push(params(2)).unwrap();
+
+        q.drain_ready(0, &mut tx); // only one fits in tx's ring
+        assert_eq!(q.len(), 1, "the entry that couldn't be forwarded stays buffered");
+
+        // Drain tx's ring downstream, freeing space, then retry.
+        let mut out = Vec::new();
+        rx.drain_block_safe(0, 16, &mut out);
+        q.drain_ready(0, &mut tx);
+        assert_eq!(q.len(), 0);
     }
 
     // ── KillQueue ────────────────────────────────────────────────────────────
