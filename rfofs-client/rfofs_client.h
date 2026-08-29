@@ -1,9 +1,10 @@
 /* C-ABI header for librfofs_client — see rfofs-client/src/lib.rs for the
  * canonical doc comments and rfofs-client/README.md for a usage example.
  *
- * Every function takes an opaque ClientHandle* obtained from rfofs_connect().
- * All functions are safe to call from any thread, but only one client
- * process is expected to be attached to a given rfofs instance at a time.
+ * Every function except rfofs_amax() (a pure function of its arguments)
+ * takes an opaque ClientHandle* obtained from rfofs_connect(). All
+ * functions are safe to call from any thread, but only one client process
+ * is expected to be attached to a given rfofs instance at a time.
  * A null handle is accepted everywhere and treated as a no-op / error return
  * (see each function's return value below) rather than crashing.
  */
@@ -29,7 +30,8 @@ extern "C" {
  * (src/queue.rs). */
 #define RFOFS_MAX_SLOTS 256u
 
-/* Opaque handle returned by rfofs_connect(); pass to every other call. */
+/* Opaque handle returned by rfofs_connect(); pass to every other call
+ * except rfofs_amax(), which needs no connection. */
 typedef struct ClientHandle ClientHandle;
 
 /* Snapshot of the queue stats living in the shared control block.
@@ -161,6 +163,17 @@ int32_t rfofs_add_fof(ClientHandle* handle,
                        float f, float gliss, float phi, float amp,
                        float alpha, float beta, float fade_level, float fade_dur,
                        float azm, float elev, float distance);
+
+/* Peak value of the FOF envelope for a given alpha/beta pair — the same
+ * normalisation factor the engine divides by internally so that
+ * rfofs_add_fof()'s amp is the grain's true peak amplitude. Returns 1.0
+ * when alpha * beta is negligible (no normalisation applied) and 0.0 for
+ * the pathological alpha * beta > 10 case, which the engine treats as
+ * silence.
+ *
+ * Takes no handle and touches no shared memory — a pure function of its two
+ * arguments, callable before rfofs_connect() and from any thread. */
+float rfofs_amax(float alpha, float beta);
 
 /* Request an early fade-out on a tracked (nonzero-id) FOF. No-op on the
  * engine side if id doesn't match any currently active FOF.

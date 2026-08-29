@@ -279,7 +279,13 @@ pub struct FofState {
 
 /// Returns the peak value of the FOF envelope as a function of α·β.
 /// Used to normalise amplitude so `params.amp` is the true peak.
-fn fof_amax(alpha: f32, beta: f32) -> f32 {
+///
+/// Public so external callers can compute the same normalisation factor the
+/// engine applies internally — `rfofs-client` re-exports it across the C ABI
+/// as `rfofs_amax`. Returns 1.0 for negligible α·β (no normalisation
+/// needed) and 0.0 for the pathological α·β > 10 case, where the envelope
+/// is treated as silence.
+pub fn fof_amax(alpha: f32, beta: f32) -> f32 {
     let x = alpha * beta;
     if x < 0.01 {
         1.0

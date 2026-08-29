@@ -10,6 +10,6 @@ pub mod shm;
 pub use clock::ClockMode;
 pub use engine::RfofsEngine;
 pub use fastsin::{active_sin, fast_sin, fast_sin_quarter};
-pub use fof::{FofKillRequest, FofParams};
+pub use fof::{FofKillRequest, FofParams, fof_amax};
 pub use offline::OfflineRenderer;
 pub use pan::PanMode;

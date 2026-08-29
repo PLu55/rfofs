@@ -27,6 +27,7 @@ int32_t  rfofs_add_fof(void* handle,
                         float alpha, float beta, float fade_level, float fade_dur,
                         float azm, float elev, float distance);
 int32_t  rfofs_kill(void* handle, uint64_t id, float fade_dur);
+float    rfofs_amax(float alpha, float beta);
 int64_t  rfofs_get_stats(void* handle, RfofsStats* out, size_t out_size);
 int32_t  rfofs_reset_stats(void* handle);
 ```
@@ -43,7 +44,10 @@ own `sizeof(RfofsStats)`, so a caller whose struct definition falls behind
 this library's degrades to missing new fields instead of a buffer overflow
 — see `STATS.md`'s "ABI safety" section, especially if you're mirroring
 `RfofsStats` by hand outside Rust (e.g. from Racket). `rfofs_reset_stats`
-zeroes all of them.
+zeroes all of them. `rfofs_amax` is the odd one out: no handle, no shared
+memory — it just returns the FOF envelope's peak for a given `alpha`/`beta`,
+i.e. the normalisation factor the engine divides by so that
+`rfofs_add_fof`'s `amp` is the grain's true peak.
 
 ## Racket usage
 
