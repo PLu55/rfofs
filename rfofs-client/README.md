@@ -5,6 +5,9 @@ from an external program (e.g. Racket via `ffi/unsafe`). Talks to `rfofs`
 over a POSIX shared-memory control plane (see `../src/shm.rs`) — no socket,
 no polling loop needed by the caller.
 
+For a task-oriented guide (timing, grain parameters, the ambisonic
+format, troubleshooting) see the [user manual](../MANUAL.md).
+
 Build: `cargo build --release -p rfofs-client` produces
 `target/release/librfofs_client.so`.
 

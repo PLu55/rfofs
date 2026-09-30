@@ -1,5 +1,8 @@
 # RFofs
 
+See **[MANUAL.md](MANUAL.md)** for the user manual: running the server,
+output modes (including the AmbiX ambisonic format), and the client API.
+
 ## Installation
 
 ### Binary only (`rfofs`)
