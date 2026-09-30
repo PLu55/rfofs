@@ -155,6 +155,10 @@ uint64_t rfofs_estimated_current_sample(ClientHandle* handle);
 /* Submit a new FOF onset. id == 0 is fire-and-forget; nonzero ids are
  * individually killable via rfofs_kill().
  *
+ * azm/elev are in radians. azm's sign depends on the server's pan mode: in
+ * stereo positive is right; in ambisonic modes (AmbiX output: ACN order,
+ * SN3D) positive is counter-clockwise, i.e. left. elev is positive up.
+ *
  * Returns 0 on success, -1 if handle is null, -2 if the shared request ring
  * is full (the caller is submitting faster than rfofs can drain it — retry
  * later). */

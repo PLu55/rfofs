@@ -35,7 +35,8 @@ struct Cli {
     /// client activates. One of `mono`, `stereo`, or
     /// `ambiO<n>D<2|3>[R<0|1>]` (e.g. `ambiO1D3`, `ambiO2D3R1`) — ambisonics
     /// of order `n`, `2`- or 3-dimensional, with an optional reverb bus
-    /// (`R0` = mono, `R1` = first-order).
+    /// (`R0` = mono, `R1` = first-order). Ambisonic output is AmbiX (ACN
+    /// channel order, SN3D normalisation) — see `rfofs::pan::PanMode`.
     #[arg(short = 'm', long = "mode", default_value = "stereo", value_parser = parse_pan_mode)]
     mode: PanMode,
 

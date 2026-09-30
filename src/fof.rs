@@ -50,9 +50,12 @@ pub struct FofParams {
     // ── Panning ───────────────────────────────────────────────────────────────
 
     /// Azimuth in radians.  Used by stereo and all ambisonic modes.
+    /// Sign convention differs by mode: in `Stereo` positive is right; in
+    /// ambisonic modes it follows AmbiX — positive is counter-clockwise,
+    /// i.e. left (see `PanMode::Ambisonic`).
     pub azm: f32,
 
-    /// Elevation in radians.  Used by 3D ambisonic modes.
+    /// Elevation in radians, positive up.  Used by ambisonic modes.
     pub elev: f32,
 
     /// Distance.  Used for distance attenuation and reverb-channel modes.

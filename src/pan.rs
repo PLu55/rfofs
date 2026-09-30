@@ -20,6 +20,14 @@ pub enum PanMode {
     /// `order` is higher). See `encode_ambisonics`/`pan_sample` for what
     /// feeds it: a distance-independent send, muted entirely below
     /// distance 1.0.
+    ///
+    /// Output format is AmbiX: ACN channel ordering, SN3D normalisation, no
+    /// Condon–Shortley phase (W, Y, Z, X, V, T, R, S, U, … for 3D). 2D
+    /// (`dims == 2`) keeps only the sectoral (`|m| == l`) components in
+    /// ascending ACN order (W, Y, X, V, U, …), still SN3D-weighted. Azimuth
+    /// follows the AmbiX convention — positive is counter-clockwise, i.e.
+    /// toward the *left* (the opposite of `Stereo`, where positive is right);
+    /// elevation positive is up. The reverb bus uses the same format.
     Ambisonic {
         order: u8,
         dims: u8,           // 2 = horizontal only, 3 = full sphere
@@ -130,13 +138,12 @@ fn pan_sample(
         }
 
         PanMode::Ambisonic { order, dims, reverb } => {
-            // B-format encoding.  For order 1:
-            //   W = s / sqrt(2)
-            //   X = s · cos(elev) · cos(azm)
+            // AmbiX encoding (ACN order, SN3D, any order).  For order 1 (3D):
+            //   W = s
             //   Y = s · cos(elev) · sin(azm)
-            //   Z = s · sin(elev)          [3D only]
-            //
-            // Higher orders: spherical harmonic encoding (stub — extend as needed).
+            //   Z = s · sin(elev)
+            //   X = s · cos(elev) · cos(azm)
+            // See `encode_ambisonics` for the general case and the 2D layout.
             let direct = ambisonic_direct_channel_count(order, dims);
             let (direct_out, rev_out) = out.split_at_mut(direct);
             encode_ambisonics(s, azm, elev, order, dims, direct_out);
@@ -151,7 +158,7 @@ fn pan_sample(
             {
                 if reverb_order == 0 {
                     if let Some(mono) = rev_out.first_mut() {
-                        *mono += sample * std::f32::consts::FRAC_1_SQRT_2;
+                        *mono += sample; // the reverb's W; SN3D W = 1
                     }
                 } else {
                     if reverb_order > 1 {
@@ -177,33 +184,78 @@ fn ambisonic_direct_channel_count(order: u8, dims: u8) -> usize {
     }
 }
 
-/// Encode a sample into ambisonics B-format channels.
-/// `out` slice is ordered [W, X, Y, (Z), higher-order ...].
+/// Encode a sample into AmbiX channels: ACN channel ordering, SN3D
+/// normalisation, no Condon–Shortley phase. Azimuth is counter-clockwise
+/// (positive = left), elevation positive = up.
+///
+/// - `dims == 3`: `out` is ACN-ordered, channel `l² + l + m`, length
+///   `(order + 1)²`.
+/// - `dims == 2`: only the sectoral (`|m| == l`) components, in ascending
+///   ACN order — `[W, Y, X, V, U, …]`, i.e. `out[2l − 1]` is `m = −l` and
+///   `out[2l]` is `m = +l` — length `2·order + 1`, still SN3D-weighted.
+///
+/// Uses the normalised associated-Legendre recursion on
+/// `Q_l^m = sqrt((l−m)!/(l+m)!) · P_l^m(sin e)`, so it stays finite for any
+/// order without factorials, and allocates nothing (runs on the audio thread
+/// via `pan_gains`).
 fn encode_ambisonics(s: f32, azm: f32, elev: f32, order: u8, dims: u8, out: &mut [f32]) {
-    let cos_e = elev.cos();
-    let sin_e = elev.sin();
-    let cos_a = azm.cos();
-    let sin_a = azm.sin();
-
-    // Order 0
-    if out.is_empty() { return; }
-    out[0] += s * std::f32::consts::FRAC_1_SQRT_2; // W
-
-    if order >= 1 && out.len() > 1 {
-        // Order 1
-        out[1] += s * cos_e * cos_a; // X
-        if out.len() > 2 {
-            out[2] += s * cos_e * sin_a; // Y
-        }
-        if dims == 3 && out.len() > 3 {
-            out[3] += s * sin_e;          // Z
+    #[inline]
+    fn add(out: &mut [f32], i: usize, v: f64) {
+        if let Some(o) = out.get_mut(i) {
+            *o += v as f32;
         }
     }
 
-    // Orders 2+ are stubbed — real spherical harmonic coefficients to be added.
-    // The channel layout follows ACN/SN3D convention.
-    if order >= 2 {
-        log::warn!("Ambisonic order > 1 not yet implemented; only order-1 encoded.");
+    let s = s as f64;
+    let (x, c) = (elev as f64).sin_cos();
+    let (sin_a, cos_a) = (azm as f64).sin_cos();
+    let order = order as usize;
+
+    // Q_m^m and cos/sin(m·a), advanced once per m.
+    let mut q_mm = 1.0f64;
+    let (mut cos_ma, mut sin_ma) = (1.0f64, 0.0f64);
+
+    for m in 0..=order {
+        if m > 0 {
+            let mf = m as f64;
+            q_mm *= c * ((2.0 * mf - 1.0) / (2.0 * mf)).sqrt();
+            let next_cos = cos_ma * cos_a - sin_ma * sin_a;
+            sin_ma = sin_ma * cos_a + cos_ma * sin_a;
+            cos_ma = next_cos;
+        }
+        // SN3D: sqrt(2 − δ_m0)
+        let norm = if m == 0 { 1.0 } else { std::f64::consts::SQRT_2 };
+
+        if dims == 2 {
+            let g = s * norm * q_mm;
+            if m == 0 {
+                add(out, 0, g);
+            } else {
+                add(out, 2 * m - 1, g * sin_ma);
+                add(out, 2 * m, g * cos_ma);
+            }
+            continue;
+        }
+
+        let mf = m as f64;
+        let mut q_prev = 0.0f64; // Q_{l−2}^m (Q_{m−1}^m = 0)
+        let mut q = q_mm; // Q_l^m
+        for l in m..=order {
+            if l > m {
+                let lf = l as f64;
+                let q_next = ((2.0 * lf - 1.0) * x * q
+                    - ((lf - 1.0) * (lf - 1.0) - mf * mf).sqrt() * q_prev)
+                    / (lf * lf - mf * mf).sqrt();
+                q_prev = q;
+                q = q_next;
+            }
+            let g = s * norm * q;
+            let acn = l * l + l;
+            add(out, acn + m, g * cos_ma);
+            if m > 0 {
+                add(out, acn - m, g * sin_ma);
+            }
+        }
     }
 }
 
@@ -313,7 +365,7 @@ mod tests {
         pan_gains(0.0, 0.0, 1.0, mode, &mut near);
         pan_gains(0.0, 0.0, 100.0, mode, &mut far);
         assert_eq!(near[4], far[4]);
-        assert!((near[4] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((near[4] - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -348,5 +400,84 @@ mod tests {
         pan_gains(0.0, 0.0, 1.0, mode, &mut gains);
         assert_eq!(gains.len(), 13);
         assert!(gains[9] != 0.0); // reverb W landed right after the 9 direct channels
+    }
+
+    fn amb_gains(order: u8, dims: u8, azm: f32, elev: f32) -> Vec<f32> {
+        let mode = PanMode::Ambisonic { order, dims, reverb: None };
+        let mut gains = vec![0.0; mode.channel_count()];
+        pan_gains(azm, elev, 1.0, mode, &mut gains);
+        gains
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < 1e-5, "channel {i}: got {a}, expected {e}");
+        }
+    }
+
+    #[test]
+    fn ambix_first_order_acn_placement() {
+        use std::f32::consts::FRAC_PI_2;
+        // [W, Y, Z, X]
+        assert_close(&amb_gains(1, 3, 0.0, 0.0), &[1.0, 0.0, 0.0, 1.0]); // front
+        assert_close(&amb_gains(1, 3, FRAC_PI_2, 0.0), &[1.0, 1.0, 0.0, 0.0]); // left
+        assert_close(&amb_gains(1, 3, 0.0, FRAC_PI_2), &[1.0, 0.0, 1.0, 0.0]); // up
+    }
+
+    #[test]
+    fn ambix_second_order_matches_closed_form_sn3d() {
+        let (a, e) = (0.7f32, 0.4f32);
+        let (sa, ca, se, ce) = (a.sin(), a.cos(), e.sin(), e.cos());
+        let h = 3f32.sqrt() / 2.0;
+        let expected = [
+            1.0,                             // W
+            ce * sa,                         // Y
+            se,                              // Z
+            ce * ca,                         // X
+            h * ce * ce * (2.0 * a).sin(),   // V
+            h * (2.0 * e).sin() * sa,        // T
+            (3.0 * se * se - 1.0) / 2.0,     // R
+            h * (2.0 * e).sin() * ca,        // S
+            h * ce * ce * (2.0 * a).cos(),   // U
+        ];
+        assert_close(&amb_gains(2, 3, a, e), &expected);
+    }
+
+    #[test]
+    fn ambix_third_order_spot_checks() {
+        let (a, e) = (-1.1f32, 0.3f32);
+        let (se, ce) = (e.sin(), e.cos());
+        let g = amb_gains(3, 3, a, e);
+        assert_eq!(g.len(), 16);
+        // ACN 9: sqrt(5/8) · cos³e · sin 3a
+        assert!((g[9] - (5.0f32 / 8.0).sqrt() * ce.powi(3) * (3.0 * a).sin()).abs() < 1e-5);
+        // ACN 12: sin e · (5 sin²e − 3) / 2
+        assert!((g[12] - se * (5.0 * se * se - 3.0) / 2.0).abs() < 1e-5);
+        // ACN 15: sqrt(5/8) · cos³e · cos 3a
+        assert!((g[15] - (5.0f32 / 8.0).sqrt() * ce.powi(3) * (3.0 * a).cos()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ambix_2d_is_sectoral_acn_subset() {
+        let (a, e) = (2.3f32, 0.25f32);
+        let full = amb_gains(2, 3, a, e);
+        let horiz = amb_gains(2, 2, a, e);
+        // [W, Y, X, V, U] = ACN [0, 1, 3, 4, 8]
+        assert_close(&horiz, &[full[0], full[1], full[3], full[4], full[8]]);
+    }
+
+    #[test]
+    fn ambix_sn3d_per_order_energy_is_unity() {
+        // SN3D addition theorem: for every direction, the squares of the
+        // 2l + 1 components of order l sum to exactly 1.
+        let order = 6u8;
+        for &(a, e) in &[(0.0f32, 0.0f32), (0.9, -0.6), (-2.5, 1.2), (3.0, 1.45)] {
+            let g = amb_gains(order, 3, a, e);
+            for l in 0..=order as usize {
+                let sum: f32 = g[l * l..(l + 1) * (l + 1)].iter().map(|v| v * v).sum();
+                assert!((sum - 1.0).abs() < 1e-4, "order {l} at ({a}, {e}): {sum}");
+            }
+        }
     }
 }

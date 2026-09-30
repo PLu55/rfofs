@@ -35,7 +35,9 @@ int32_t  rfofs_reset_stats(void* handle);
 `rfofs_connect` returns null if no running `rfofs` is found (or its shared
 segment doesn't match this build). `rfofs_add_fof`/`rfofs_kill` return 0 on
 success, -1 for a null/invalid handle, -2 if the shared request/kill ring is
-momentarily full (retry). `RfofsStats` holds `too_late`, `too_early`,
+momentarily full (retry). `azm`/`elev` are radians; in stereo mode positive
+`azm` is right, in ambisonic modes (AmbiX output: ACN order, SN3D) it is
+counter-clockwise, i.e. left, and positive `elev` is up. `RfofsStats` holds `too_late`, `too_early`,
 `slot_full`, `queue_size`, `add_fof_calls`, `n_slots`,
 `slot_offset_histogram`, `max_slot_occupancy`, and `ingress_max_usage` —
 see [`STATS.md`](STATS.md) for what each field means and how to read them
