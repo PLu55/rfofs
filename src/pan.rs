@@ -53,6 +53,49 @@ impl PanMode {
         }
     }
 
+    /// Parse the unspaced notation of the server's `-m`/`--mode` option:
+    /// `mono`, `stereo`, or `ambiO<n>D<2|3>[R<0|1>]` (e.g. `ambiO1D3`,
+    /// `ambiO2D3R1`). This is a stricter sibling of [`parse`](Self::parse)'s
+    /// "amb O2 D3 R1" notation, purpose-built for shell arguments and for
+    /// callers across the C ABI. Returns None if the string is not
+    /// recognised.
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("mono") {
+            return Some(PanMode::Mono);
+        }
+        if s.eq_ignore_ascii_case("stereo") {
+            return Some(PanMode::Stereo);
+        }
+
+        let rest = s.strip_prefix("ambi")?;
+        let rest = rest.strip_prefix('O')?;
+        let d_pos = rest.find('D')?;
+        let order: u8 = rest[..d_pos].parse().ok()?;
+
+        let after_d = &rest[d_pos + 1..];
+        let (dims_str, reverb_str) = match after_d.find('R') {
+            Some(r_pos) => (&after_d[..r_pos], Some(&after_d[r_pos + 1..])),
+            None => (after_d, None),
+        };
+        let dims: u8 = dims_str.parse().ok()?;
+        if dims != 2 && dims != 3 {
+            return None;
+        }
+
+        let reverb = match reverb_str {
+            None => None,
+            Some(r) => {
+                let k: u8 = r.parse().ok()?;
+                if k != 0 && k != 1 {
+                    return None;
+                }
+                Some(k)
+            }
+        };
+
+        Some(PanMode::Ambisonic { order, dims, reverb })
+    }
+
     /// Parse the ambOnDmRk notation string, e.g. "amb O2 D3 R1" or "amb O1 D2".
     /// Returns None if the string is not recognised.
     pub fn parse(s: &str) -> Option<Self> {

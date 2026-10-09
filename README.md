@@ -23,10 +23,11 @@ installed system-wide.
     make build
     sudo make install
 
-`make build` compiles `rfofs` and `rfofs-client` as your normal user.
-`make install` then copies `rfofs` (to `$(PREFIX)/bin`), rfofs-client's
-shared library, `librfofs_client.so` (to `$(PREFIX)/lib`), and its C header,
-`rfofs_client.h` (to `$(PREFIX)/include`) — it never invokes `cargo`, so it's
+`make build` compiles `rfofs`, `rfofs-client` and `rfofs-offline` as your
+normal user. `make install` then copies `rfofs` (to `$(PREFIX)/bin`), the
+shared libraries `librfofs_client.so` and `librfofs_offline.so` (to
+`$(PREFIX)/lib`), and their C headers, `rfofs_client.h` and
+`rfofs_offline.h` (to `$(PREFIX)/include`) — it never invokes `cargo`, so it's
 safe to run under `sudo` (running `cargo build` itself as root would leave
 root-owned files under `./target/` and break later unprivileged builds).
 `PREFIX` defaults to `/usr/local`, matching the `cargo install` default

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rfofs-client"]
+members = [".", "rfofs-client", "rfofs-offline"]
 
 [package]
 name = "rfofs"

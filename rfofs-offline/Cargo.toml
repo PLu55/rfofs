@@ -1,0 +1,15 @@
+[package]
+name = "rfofs-offline"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+name = "rfofs_offline"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rfofs = { path = ".." }
+
+[dev-dependencies]
+# Reading rendered files back in the integration tests.
+sndfile = "0.1"

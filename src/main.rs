@@ -65,47 +65,9 @@ fn parse_clock_mode(s: &str) -> Result<ClockMode, String> {
     ClockMode::parse(s).ok_or_else(|| format!("invalid clock mode: {s}"))
 }
 
-/// Parses the CLI's `-m`/`--mode` value: `mono`, `stereo`, or
-/// `ambiO<n>D<2|3>[R<0|1>]` (e.g. `ambiO1D3`, `ambiO2D3R1`). This is a
-/// stricter, unspaced sibling of `PanMode::parse`'s "amb O2 D3 R1" notation,
-/// purpose-built for shell arguments.
+/// Parses the CLI's `-m`/`--mode` value — see `PanMode::parse_cli`.
 fn parse_pan_mode(s: &str) -> Result<PanMode, String> {
-    if s.eq_ignore_ascii_case("mono") {
-        return Ok(PanMode::Mono);
-    }
-    if s.eq_ignore_ascii_case("stereo") {
-        return Ok(PanMode::Stereo);
-    }
-
-    let invalid = || format!("invalid mode: {s}");
-
-    let rest = s.strip_prefix("ambi").ok_or_else(invalid)?;
-    let rest = rest.strip_prefix('O').ok_or_else(invalid)?;
-    let d_pos = rest.find('D').ok_or_else(invalid)?;
-    let order: u8 = rest[..d_pos].parse().map_err(|_| invalid())?;
-
-    let after_d = &rest[d_pos + 1..];
-    let (dims_str, reverb_str) = match after_d.find('R') {
-        Some(r_pos) => (&after_d[..r_pos], Some(&after_d[r_pos + 1..])),
-        None => (after_d, None),
-    };
-    let dims: u8 = dims_str.parse().map_err(|_| invalid())?;
-    if dims != 2 && dims != 3 {
-        return Err(invalid());
-    }
-
-    let reverb = match reverb_str {
-        None => None,
-        Some(r) => {
-            let k: u8 = r.parse().map_err(|_| invalid())?;
-            if k != 0 && k != 1 {
-                return Err(invalid());
-            }
-            Some(k)
-        }
-    };
-
-    Ok(PanMode::Ambisonic { order, dims, reverb })
+    PanMode::parse_cli(s).ok_or_else(|| format!("invalid mode: {s}"))
 }
 
 fn main() {

@@ -8,11 +8,12 @@ through a small C library.
 - [Installation](#installation)
 - [Part I — The server (`rfofs`)](#part-i--the-server-rfofs)
 - [Part II — The client library (`librfofs_client`)](#part-ii--the-client-library-librfofs_client)
+- [Part III — The offline library (`librfofs_offline`)](#part-iii--the-offline-library-librfofs_offline)
 - [Troubleshooting](#troubleshooting)
 
 ## Overview
 
-RFofs has two parts:
+RFofs has two parts, and a third for rendering to a file:
 
 - **The server, `rfofs`.** A JACK client that renders the audio. It has no
   user interface and schedules nothing by itself: every grain comes from a
@@ -22,7 +23,12 @@ RFofs has two parts:
   loads it to connect to a running server, schedule grains, stop them early,
   and read the server's settings and statistics.
 
-The two talk through a POSIX shared-memory segment named `/rfofs_ctl`. No
+- **The offline library, `librfofs_offline.so`,** with its header
+  `rfofs_offline.h`. It renders grains to a sound file with the same engine
+  as the server, and needs neither the server nor JACK. See
+  [Part III](#part-iii--the-offline-library-librfofs_offline).
+
+The server and the client library talk through a POSIX shared-memory segment named `/rfofs_ctl`. No
 network or sockets are involved, so server and client must run on the same
 machine.
 
@@ -46,6 +52,8 @@ This installs:
 | `rfofs` (server) | `/usr/local/bin/rfofs` |
 | `librfofs_client.so` | `/usr/local/lib/` |
 | `rfofs_client.h` | `/usr/local/include/` |
+| `librfofs_offline.so` | `/usr/local/lib/` |
+| `rfofs_offline.h` | `/usr/local/include/` |
 
 Use `make install PREFIX=/opt/rfofs` for another location. To enable the
 scheduling statistics (see [Statistics](#statistics)), build with
@@ -579,6 +587,59 @@ the repository while the server is running:
 ```sh
 cargo run --release -p rfofs-client --example shm_client_smoke
 ```
+
+---
+
+## Part III — The offline library (`librfofs_offline`)
+
+`librfofs_offline.so` renders grains to a WAV file (32-bit float) instead of
+playing them. It uses the server's engine and panning, so a file sounds as
+the same grains would live, and its ambisonic output is
+[AmbiX](#ambisonics-ambix) too. It is independent of the server: nothing
+needs to be running, and it does not use JACK.
+
+Link with `-lrfofs_offline` and include `rfofs_offline.h`.
+
+### Rendering a file
+
+```c
+OfflineHandle *job = rfofs_offline_open("out.wav", 48000.0f, "ambiO1D3R1", 512);
+if (!job) { /* unknown mode, or the file cannot be opened */ }
+
+rfofs_offline_add_fof(job, start_sample, f, gliss, phi, amp, alpha, beta,
+                      fade_level, fade_dur, azm, elev, distance);
+/* ... more grains, in any order ... */
+
+int64_t dropped = rfofs_offline_close(job, min_samples);
+```
+
+- **Mode.** The same notation as the server's `-m` option: `mono`, `stereo`
+  or `ambiO<n>D<2|3>[R<0|1>]` (see [Output modes](#output-modes)). It fixes
+  the file's channel count, which `rfofs_offline_channels` returns.
+- **Grains.** The parameters are those of `rfofs_add_fof` (see
+  [Grain parameters](#grain-parameters)) without the id. `start_sample`
+  counts from the start of the file, not from a server clock.
+- **Order.** Grains may be added in any order. They are kept in memory and
+  rendered, sorted by start time, by `rfofs_offline_close`, which is
+  therefore where the time is spent.
+- **Length.** The file runs until the last grain has decayed. `min_samples`
+  makes it at least that long (rounded up to a whole block); pass 0 for no
+  minimum.
+
+A job is not thread-safe: use it from one thread at a time.
+
+### Function reference
+
+| Function | Returns |
+| --- | --- |
+| `rfofs_offline_version()` | The library's name and version, a static string. |
+| `rfofs_offline_open(path, sample_rate, mode, block_size)` | A job, or `NULL` on an unknown mode, a non-positive `sample_rate` or `block_size`, or a file that cannot be opened. |
+| `rfofs_offline_channels(job)` | The file's channel count; 0 for `NULL`. |
+| `rfofs_offline_add_fof(job, start_sample, …)` | 0, or -1 for `NULL`. |
+| `rfofs_offline_close(job, min_samples)` | The number of grains dropped (0 when all were rendered), -1 for `NULL`, -2 if rendering failed. The job is released. |
+
+Grains are dropped only when more of them start within one block than the
+renderer's queue holds (4096).
 
 ---
 

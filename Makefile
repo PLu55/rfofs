@@ -1,5 +1,6 @@
 # Installs rfofs (JACK server binary), jack_probe (JACK diagnostics binary),
-# rfofs-client (C-ABI shared library), and its C header together. PREFIX
+# rfofs-client and rfofs-offline (C-ABI shared libraries), and their C
+# headers together. PREFIX
 # defaults to /usr/local, matching the
 # `[install] root = "/usr/local"` default set in .cargo/config.toml.
 #
@@ -29,6 +30,10 @@ LIB_NAME    := librfofs_client.so
 LIB_PATH    := target/release/$(LIB_NAME)
 HEADER_NAME := rfofs_client.h
 HEADER_PATH := rfofs-client/$(HEADER_NAME)
+OFFLINE_LIB_NAME    := librfofs_offline.so
+OFFLINE_LIB_PATH    := target/release/$(OFFLINE_LIB_NAME)
+OFFLINE_HEADER_NAME := rfofs_offline.h
+OFFLINE_HEADER_PATH := rfofs-offline/$(OFFLINE_HEADER_NAME)
 
 .PHONY: build install uninstall
 
@@ -36,7 +41,7 @@ build:
 	$(CARGO) build --release --workspace
 
 install:
-	@test -f $(BIN_PATH) && test -f $(PROBE_PATH) && test -f $(LIB_PATH) || { \
+	@test -f $(BIN_PATH) && test -f $(PROBE_PATH) && test -f $(LIB_PATH) && test -f $(OFFLINE_LIB_PATH) || { \
 		echo "error: build artifacts missing — run 'make build' first (as your normal user, not root)" >&2; \
 		exit 1; \
 	}
@@ -45,13 +50,17 @@ install:
 	$(INSTALL) -m 755 $(PROBE_PATH) $(BINDIR)/$(PROBE_NAME)
 	$(INSTALL) -d $(LIBDIR)
 	$(INSTALL) -m 755 $(LIB_PATH) $(LIBDIR)/$(LIB_NAME)
+	$(INSTALL) -m 755 $(OFFLINE_LIB_PATH) $(LIBDIR)/$(OFFLINE_LIB_NAME)
 	-ldconfig $(LIBDIR) 2>/dev/null
 	$(INSTALL) -d $(INCDIR)
 	$(INSTALL) -m 644 $(HEADER_PATH) $(INCDIR)/$(HEADER_NAME)
+	$(INSTALL) -m 644 $(OFFLINE_HEADER_PATH) $(INCDIR)/$(OFFLINE_HEADER_NAME)
 
 uninstall:
 	rm -f $(BINDIR)/$(BIN_NAME)
 	rm -f $(BINDIR)/$(PROBE_NAME)
 	rm -f $(LIBDIR)/$(LIB_NAME)
+	rm -f $(LIBDIR)/$(OFFLINE_LIB_NAME)
 	-ldconfig $(LIBDIR) 2>/dev/null
 	rm -f $(INCDIR)/$(HEADER_NAME)
+	rm -f $(INCDIR)/$(OFFLINE_HEADER_NAME)

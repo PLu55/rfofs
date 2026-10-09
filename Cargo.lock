@@ -683,6 +683,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfofs-offline"
+version = "0.2.0"
+dependencies = [
+ "rfofs",
+ "sndfile",
+]
+
+[[package]]
 name = "rtrb"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

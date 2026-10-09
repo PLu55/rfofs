@@ -8,6 +8,16 @@ use crate::{PanMode, RfofsEngine};
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Why [`OfflineRenderer::try_add_fof`] refused a FOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineAddError {
+    /// `start_sample` is less than that of the previously submitted FOF.
+    NotMonotonic,
+    /// The ring buffer feeding the time wheel is full: more FOFs start
+    /// within one block than it has room for.
+    QueueFull,
+}
+
 /// Offline FOF synthesiser that writes directly to a sound file.
 ///
 /// FOFs are submitted via [`add_fof`](OfflineRenderer::add_fof). Blocks are
@@ -83,19 +93,42 @@ impl OfflineRenderer {
     /// the file as the engine clock advances to stay just behind
     /// `params.start_sample`: a block is processed whenever
     /// `start_sample > engine_clock + block_size`.
+    ///
+    /// Panics where [`try_add_fof`](Self::try_add_fof) returns an error.
     pub fn add_fof(&mut self, params: FofParams) {
-        assert!(
-            params.start_sample >= self.last_start_sample,
-            "start_sample {} < previous {} — FOF start times must be weakly monotonic",
-            params.start_sample,
-            self.last_start_sample,
-        );
-        self.wheel_tx.push(params).expect("time wheel full");
+        match self.try_add_fof(params) {
+            Ok(()) => {}
+            Err(OfflineAddError::NotMonotonic) => panic!(
+                "start_sample {} < previous {} — FOF start times must be weakly monotonic",
+                params.start_sample, self.last_start_sample,
+            ),
+            Err(OfflineAddError::QueueFull) => panic!("time wheel full"),
+        }
+    }
+
+    /// [`add_fof`](Self::add_fof), returning an error instead of panicking.
+    /// A refused FOF is not rendered; the renderer stays usable.
+    pub fn try_add_fof(&mut self, params: FofParams) -> Result<(), OfflineAddError> {
+        if params.start_sample < self.last_start_sample {
+            return Err(OfflineAddError::NotMonotonic);
+        }
+        self.wheel_tx.push(params).map_err(|_| OfflineAddError::QueueFull)?;
         let block_size = self.block_size as u64;
         while params.start_sample > self.engine.sample_clock() + block_size {
             self.process_one_block();
         }
         self.last_start_sample = params.start_sample;
+        Ok(())
+    }
+
+    /// Render blocks until the engine clock has reached `sample`, so the
+    /// file is at least that long (rounded up to a whole block) however
+    /// early the FOFs die. FOFs submitted afterwards must not start before
+    /// the clock this leaves the engine at.
+    pub fn advance_to(&mut self, sample: u64) {
+        while self.engine.sample_clock() < sample {
+            self.process_one_block();
+        }
     }
 
     /// Flush all remaining audio and close the output file.
