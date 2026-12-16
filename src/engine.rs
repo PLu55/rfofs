@@ -1,11 +1,36 @@
 use std::collections::HashMap;
 use slab::Slab;
 
-use crate::fof::{FofKillRequest, FofParams, FofPhase, FofState};
+use crate::fof::{fof_group, FofKillRequest, FofParams, FofPhase, FofState, KILL_BY_GROUP};
 use crate::pan::{pan_gains, PanMode};
 use crate::queue::{KillQueueConsumer, TimeWheelConsumer};
 
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// How many killed groups the engine remembers at once. A group kill also
+/// drops grains of that group that start later; a remembered group is
+/// forgotten after [`KILLED_GROUP_HOLD_SECONDS`], or earlier when this many
+/// newer groups have been killed since.
+pub const KILLED_GROUP_CAPACITY: usize = 64;
+
+/// How long, in seconds, the engine keeps dropping grains of a killed group.
+/// It must outlast the time-wheel horizon (about 1.4 s at 48 kHz with the
+/// server's defaults), so a grain queued before the kill but starting after
+/// it is dropped, plus the time a client may still be sending grains of the
+/// group after it asked for the kill.
+pub const KILLED_GROUP_HOLD_SECONDS: f32 = 10.0;
+
+/// A killed group and the sample from which it is forgotten.
+#[derive(Clone, Copy)]
+struct KilledGroup {
+    group: u64,
+    until_sample: u64,
+}
+
+/// Whether grains of `group` are being dropped at sample `now`.
+fn is_killed_group(killed: &[KilledGroup], group: u64, now: u64) -> bool {
+    group != 0 && killed.iter().any(|k| k.group == group && now < k.until_sample)
+}
 
 /// The core audio-thread engine.
 ///
@@ -52,6 +77,14 @@ pub struct RfofsEngine {
 
     /// Kill queue consumer.
     kill_rx: KillQueueConsumer,
+
+    /// Recently killed groups, a ring of [`KILLED_GROUP_CAPACITY`] entries;
+    /// incoming grains of these groups are dropped. Preallocated, so a
+    /// group kill does not allocate on the audio thread.
+    killed_groups: Vec<KilledGroup>,
+
+    /// Where the next killed group goes in `killed_groups`.
+    killed_groups_next: usize,
 }
 
 impl RfofsEngine {
@@ -77,6 +110,8 @@ impl RfofsEngine {
             sample_clock: 0,
             wheels,
             kill_rx,
+            killed_groups: Vec::with_capacity(KILLED_GROUP_CAPACITY),
+            killed_groups_next: 0,
         }
     }
 
@@ -97,6 +132,9 @@ impl RfofsEngine {
 
         // ── 2. Spawn incoming FOFs ────────────────────────────────────────
         for params in self.incoming.drain(..) {
+            if is_killed_group(&self.killed_groups, fof_group(params.id), block_start) {
+                continue;
+            }
             let idx = self.active.insert(FofState::spawn(params, self.sample_rate));
             if params.id != 0 {
                 self.id_map.insert(params.id, idx);
@@ -104,11 +142,15 @@ impl RfofsEngine {
         }
 
         // ── 3. Process kills ──────────────────────────────────────────────
-        for req in self.kill_requests.drain(..) {
-            if let Some(&idx) = self.id_map.get(&req.id) {
+        for i in 0..self.kill_requests.len() {
+            let req = self.kill_requests[i];
+            if req.kind == KILL_BY_GROUP {
+                self.kill_group(req.id, req.fade_dur, block_start);
+            } else if let Some(&idx) = self.id_map.get(&req.id) {
                 self.active[idx].trigger_fade_out(req.fade_dur);
             }
         }
+        self.kill_requests.clear();
 
         // ── 4. Block-level DSP ───────────────────────────────────────────────
         if block_size > self.mono_buf.len() {
@@ -194,5 +236,153 @@ impl RfofsEngine {
 
     fn drain_kills(&mut self) {
         self.kill_rx.drain_all(&mut self.kill_requests);
+    }
+
+    /// Fade out every active grain of `group` and remember the group, so
+    /// grains of it that start later are dropped. Group 0 is no group.
+    fn kill_group(&mut self, group: u64, fade_dur: f32, now: u64) {
+        if group == 0 {
+            return;
+        }
+        for (_, fof) in self.active.iter_mut() {
+            if fof_group(fof.params.id) == group {
+                fof.trigger_fade_out(fade_dur);
+            }
+        }
+        let entry = KilledGroup {
+            group,
+            until_sample: now + (KILLED_GROUP_HOLD_SECONDS * self.sample_rate) as u64,
+        };
+        if self.killed_groups.len() < KILLED_GROUP_CAPACITY {
+            self.killed_groups.push(entry);
+        } else {
+            self.killed_groups[self.killed_groups_next] = entry;
+        }
+        self.killed_groups_next = (self.killed_groups_next + 1) % KILLED_GROUP_CAPACITY;
+    }
+
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fof::FOF_GROUP_SHIFT;
+    use crate::queue::{kill_queue, time_wheel, KillQueueProducer, TimeWheelProducer};
+
+    const SR: f32 = 48_000.0;
+    const BLOCK: usize = 256;
+
+    fn engine() -> (RfofsEngine, TimeWheelProducer, KillQueueProducer) {
+        let (wheel_tx, wheel_rx) = time_wheel(4096, 256, BLOCK as u64, 64);
+        let (kill_tx, kill_rx) = kill_queue(256);
+        let engine = RfofsEngine::new(SR, PanMode::Mono, 256, BLOCK, vec![wheel_rx], kill_rx);
+        (engine, wheel_tx, kill_tx)
+    }
+
+    /// A grain that rings for seconds unless killed.
+    fn grain(id: u64, start_sample: u64) -> FofParams {
+        FofParams {
+            id,
+            start_sample,
+            f: 440.0,
+            gliss: 0.0,
+            phi: 0.0,
+            amp: 0.1,
+            alpha: 1.0,
+            beta: 0.001,
+            fade_level: 0.001,
+            fade_dur: 0.01,
+            azm: 0.0,
+            elev: 0.0,
+            distance: 1.0,
+        }
+    }
+
+    fn id(group: u64, seq: u64) -> u64 {
+        (group << FOF_GROUP_SHIFT) | seq
+    }
+
+    /// Run `n` blocks; return the peak absolute output of the last block.
+    fn run(engine: &mut RfofsEngine, n: usize) -> f32 {
+        let mut buf = vec![0.0f32; BLOCK];
+        let mut peak = 0.0f32;
+        for _ in 0..n {
+            for x in buf.iter_mut() {
+                *x = 0.0;
+            }
+            let mut outs = [&mut buf[..]];
+            engine.process_block(&mut outs, BLOCK);
+            peak = buf.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        }
+        peak
+    }
+
+    // 10 ms fade = 480 samples, so 4 blocks after the kill the grain is gone.
+    const FADE: f32 = 0.01;
+    const AFTER_FADE: usize = 4;
+
+    #[test]
+    fn group_kill_fades_only_that_group() {
+        let (mut engine, mut wheel, mut kills) = engine();
+        wheel.push(grain(id(1, 1), 0)).unwrap();
+        wheel.push(grain(id(1, 2), 0)).unwrap();
+        wheel.push(grain(id(2, 3), 0)).unwrap();
+        run(&mut engine, 4);
+        assert_eq!(engine.active_count(), 3);
+
+        kills.push(FofKillRequest::group(1, FADE)).unwrap();
+        run(&mut engine, 1 + AFTER_FADE);
+        assert_eq!(engine.active_count(), 1, "only the grain of group 2 is left");
+    }
+
+    #[test]
+    fn grain_of_a_killed_group_starting_later_is_dropped() {
+        let (mut engine, mut wheel, mut kills) = engine();
+        // Queued before the kill, starting 20 blocks after it.
+        wheel.push(grain(id(5, 1), 20 * BLOCK as u64)).unwrap();
+        kills.push(FofKillRequest::group(5, FADE)).unwrap();
+        run(&mut engine, 2);
+        // Sent after the kill.
+        wheel.push(grain(id(5, 2), 4 * BLOCK as u64)).unwrap();
+        // A grain of another group is not affected.
+        wheel.push(grain(id(6, 3), 4 * BLOCK as u64)).unwrap();
+
+        let peak = run(&mut engine, 30);
+        assert_eq!(engine.active_count(), 1);
+        assert!(peak > 0.0, "the grain of group 6 sounds");
+    }
+
+    #[test]
+    fn killed_group_is_forgotten_after_the_hold() {
+        let (mut engine, mut wheel, mut kills) = engine();
+        kills.push(FofKillRequest::group(7, FADE)).unwrap();
+        run(&mut engine, 1);
+        let hold = (KILLED_GROUP_HOLD_SECONDS * SR) as u64;
+        engine.set_sample_clock(hold + BLOCK as u64);
+        wheel.push(grain(id(7, 1), hold + 2 * BLOCK as u64)).unwrap();
+        run(&mut engine, 3);
+        assert_eq!(engine.active_count(), 1);
+    }
+
+    #[test]
+    fn grains_without_a_group_are_not_killed_by_group_zero() {
+        let (mut engine, mut wheel, mut kills) = engine();
+        wheel.push(grain(1, 0)).unwrap();
+        run(&mut engine, 1);
+        kills.push(FofKillRequest::group(0, FADE)).unwrap();
+        run(&mut engine, 1 + AFTER_FADE);
+        assert_eq!(engine.active_count(), 1);
+    }
+
+    #[test]
+    fn kill_by_id_still_works() {
+        let (mut engine, mut wheel, mut kills) = engine();
+        wheel.push(grain(id(3, 1), 0)).unwrap();
+        wheel.push(grain(id(3, 2), 0)).unwrap();
+        run(&mut engine, 1);
+        kills.push(FofKillRequest::id(id(3, 1), FADE)).unwrap();
+        run(&mut engine, 1 + AFTER_FADE);
+        assert_eq!(engine.active_count(), 1);
     }
 }

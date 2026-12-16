@@ -50,7 +50,11 @@ const MAGIC: u64 = 0x5246_4F46_535F_4331; // arbitrary constant, checked on atta
 // rather than silently misinterpret each other's bytes — `ClientShm::attach`
 // already rejects on a version mismatch, so this is free insurance via a
 // mechanism that already exists for exactly this.
-const VERSION: u32 = 2;
+//
+// Bumped from 2: `FofKillRequest` gained a `kind` field (kill one grain or a
+// group). Its size did not change, but an old client leaves `kind` as
+// padding, which a new server could read as a group kill.
+const VERSION: u32 = 3;
 const FOF_CAP: usize = 4096; // mirrors main.rs's existing wheel ingress_capacity
 const KILL_CAP: usize = 256; // mirrors main.rs's existing kill_queue capacity
 pub const SHM_NAME: &str = "/rfofs_ctl";

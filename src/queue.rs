@@ -753,7 +753,7 @@ mod tests {
     }
 
     fn kill(id: u64) -> FofKillRequest {
-        FofKillRequest { id, fade_dur: 100.0 }
+        FofKillRequest::id(id, 100.0)
     }
 
     // ── Wheel<T> ─────────────────────────────────────────────────────────────

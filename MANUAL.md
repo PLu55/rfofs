@@ -428,9 +428,30 @@ by to make `amp` the true peak. You rarely need it. It needs no connection.
 - A kill only affects a grain that has **already started**. Killing an id
   that hasn't started yet, has finished, or doesn't exist does nothing.
 
+#### Groups
+
+An id can also carry a group in its high bits:
+`id = (group << RFOFS_GROUP_SHIFT) | seq`, with `RFOFS_GROUP_SHIFT = 40`.
+Group 0 means no group, so ids below 2⁴⁰ belong to none. Grains of one group
+can be stopped together:
+
+```c
+rfofs_kill_group(h, group, fade_dur_seconds);
+```
+
+- Every sounding grain of the group starts a linear fade-out of `fade_dur`.
+- Grains of the group that start later are dropped. That includes grains
+  already queued for a later start, which a plain `rfofs_kill` cannot reach.
+  The server keeps dropping them for 10 s (`KILLED_GROUP_HOLD_SECONDS`), then
+  forgets the group. It remembers the last 64 killed groups.
+- Do not reuse a group soon after killing it.
+- One request covers the whole group, so killing many grains cannot fill
+  the kill ring.
+- Group 0 is ignored.
+
 ### Return values
 
-`rfofs_add_fof`, `rfofs_kill`, `rfofs_set_clock_mode`, and
+`rfofs_add_fof`, `rfofs_kill`, `rfofs_kill_group`, `rfofs_set_clock_mode`, and
 `rfofs_reset_stats` return:
 
 | Value | Meaning | What to do |
@@ -488,6 +509,7 @@ field, how to read them together, and this ABI rule.
 | `rfofs_set_clock_mode(h, mode)` | Switch clock mode. |
 | `rfofs_add_fof(h, …)` | Schedule a grain. |
 | `rfofs_kill(h, id, fade_dur)` | Fade out a tracked grain early. |
+| `rfofs_kill_group(h, group, fade_dur)` | Fade out every grain of a group and drop its later grains. |
 | `rfofs_amax(alpha, beta)` | Envelope normalisation factor (no handle needed). |
 | `rfofs_stats_enabled(h)` | Whether statistics are being kept. |
 | `rfofs_get_stats(h, out, size)` | Read a statistics snapshot. |
@@ -558,6 +580,7 @@ Build with `cc vowel.c -lrfofs_client -lm -o vowel`.
         _float _float _float             ; azm elev distance
         -> _int32))
 (define-rfofs rfofs_kill (_fun _pointer _uint64 _float -> _int32))
+(define-rfofs rfofs_kill_group (_fun _pointer _uint32 _float -> _int32))
 
 (define h (rfofs_connect))
 (unless h (error 'rfofs "no running rfofs found"))

@@ -18,7 +18,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use rfofs::fof::{FofKillRequest, FofParams};
+use rfofs::fof::{FofKillRequest, FofParams, FOF_GROUP_SHIFT};
 use rfofs::shm::ClientShm;
 
 /// Drive the server's sample clock from `jack_frame_time()` (the default).
@@ -362,7 +362,32 @@ pub extern "C" fn rfofs_amax(alpha: f32, beta: f32) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rfofs_kill(handle: *mut ClientHandle, id: u64, fade_dur: f32) -> i32 {
     let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
-    match handle.shm.block().try_push_kill(FofKillRequest { id, fade_dur }) {
+    match handle.shm.block().try_push_kill(FofKillRequest::id(id, fade_dur)) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// Number of bits of a FOF id below its group: a grain's id is
+/// `(group << RFOFS_GROUP_SHIFT) | seq`, where group 0 means no group.
+pub const RFOFS_GROUP_SHIFT: u32 = FOF_GROUP_SHIFT;
+
+/// Request an early fade-out on every FOF of `group`: the grains of the
+/// group that are sounding fade out over `fade_dur` seconds, and grains of
+/// the group that start later are dropped, also those already queued. The
+/// engine keeps dropping them for a while (`KILLED_GROUP_HOLD_SECONDS`, 10 s)
+/// and then forgets the group, so a group should not be reused soon after a
+/// kill. Group 0 (no group) is ignored.
+///
+/// Same concurrency and return values as [`rfofs_kill`].
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by [`rfofs_connect`]
+/// that hasn't yet been passed to [`rfofs_disconnect`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rfofs_kill_group(handle: *mut ClientHandle, group: u32, fade_dur: f32) -> i32 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return -1 };
+    match handle.shm.block().try_push_kill(FofKillRequest::group(group as u64, fade_dur)) {
         Ok(()) => 0,
         Err(_) => -2,
     }

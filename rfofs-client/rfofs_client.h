@@ -186,6 +186,19 @@ float rfofs_amax(float alpha, float beta);
  * full. */
 int32_t rfofs_kill(ClientHandle* handle, uint64_t id, float fade_dur);
 
+/* A grain's id is (group << RFOFS_GROUP_SHIFT) | seq; group 0 means no
+ * group. */
+#define RFOFS_GROUP_SHIFT 40
+
+/* Fade out every grain of `group` over fade_dur seconds. Grains of the group
+ * that start later, also those already queued, are dropped; the server keeps
+ * dropping them for 10 s, then forgets the group, so do not reuse a group
+ * soon after killing it. Group 0 is ignored.
+ *
+ * Returns 0 on success, -1 if handle is null, -2 if the shared kill ring is
+ * full. */
+int32_t rfofs_kill_group(ClientHandle* handle, uint32_t group, float fade_dur);
+
 /* Whether the connected server was built with the `statistics` feature,
  * i.e. whether the counts read back by rfofs_get_stats() are actually being
  * tracked. When this returns false, rfofs_get_stats() still succeeds but

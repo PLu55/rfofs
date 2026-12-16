@@ -76,15 +76,50 @@ impl FofParams {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Request to trigger an early fade-out on a tracked (id != 0) FOF.
+/// Bits of a FOF id below its group: `id = (group << FOF_GROUP_SHIFT) | seq`.
+///
+/// A group is a set of grains that can be stopped together with one
+/// [`FofKillRequest::group`], for example every grain of one voice. Group 0
+/// means no group: ids below `1 << FOF_GROUP_SHIFT` belong to no group.
+pub const FOF_GROUP_SHIFT: u32 = 40;
+
+/// The group a FOF id belongs to; 0 when it belongs to none.
+#[inline]
+pub fn fof_group(id: u64) -> u64 {
+    id >> FOF_GROUP_SHIFT
+}
+
+/// What a [`FofKillRequest`] targets: one grain, or a group of grains.
+pub const KILL_BY_ID: u32 = 0;
+pub const KILL_BY_GROUP: u32 = 1;
+
+/// Request to trigger an early fade-out on a tracked (id != 0) FOF, or on
+/// every FOF of a group.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FofKillRequest {
-    /// Must match the `id` in `FofParams`; ignored if not found.
+    /// With [`KILL_BY_ID`], must match the `id` in `FofParams`; ignored if
+    /// not found. With [`KILL_BY_GROUP`], the group (see [`fof_group`]).
     pub id: u64,
 
     /// Duration of the fade-out ramp in seconds.
     pub fade_dur: f32,
+
+    /// [`KILL_BY_ID`] or [`KILL_BY_GROUP`].
+    pub kind: u32,
+}
+
+impl FofKillRequest {
+    /// Fade out the grain with this id.
+    pub fn id(id: u64, fade_dur: f32) -> Self {
+        FofKillRequest { id, fade_dur, kind: KILL_BY_ID }
+    }
+
+    /// Fade out every grain of `group`, including grains of the group that
+    /// start after the request (see `RfofsEngine`).
+    pub fn group(group: u64, fade_dur: f32) -> Self {
+        FofKillRequest { id: group, fade_dur, kind: KILL_BY_GROUP }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
